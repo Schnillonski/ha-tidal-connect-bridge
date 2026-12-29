@@ -1196,7 +1196,7 @@ class TidalControl:
         self.level: int | None = None  # last volume (0..100) both sides agree on
         self.muted: bool | None = None
         self.from_tidal_at = NEVER
-        self.is_group = False  # a group player, or currently the leader of a synced group
+        self.is_group = False  # a group player, or currently the leader of a synced group (never with group_volume off)
         self.connected = False
         self.away_polls = 0  # polls in a row that saw MA play something else / nothing
         self.last_media: tuple | None = None
@@ -1417,7 +1417,8 @@ class TidalControl:
         except RuntimeError:
             return
         now = time.monotonic()
-        self.is_group = p.get("type") == "group" or bool(p.get("group_members"))
+        self.is_group = bool(t.mgr.options.get("group_volume", True)) and \
+            (p.get("type") == "group" or bool(p.get("group_members")))
         level, muted = p.get("volume_level"), p.get("volume_muted")
         if self.is_group and p.get("group_volume") is not None:
             level = p.get("group_volume")

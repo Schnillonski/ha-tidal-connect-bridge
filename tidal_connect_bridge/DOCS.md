@@ -50,6 +50,7 @@ The page is only reachable through Home Assistant.
 | `ma_url` | http://127.0.0.1:8095 | Music Assistant address. The default works when Music Assistant runs as an add-on on the same machine. The audio goes to the same address |
 | `stop_after` | 5 | Seconds of silence from Tidal (for example after a disconnect) before the player is stopped. With `audio_route: vban` this also applies to a pause |
 | `tidal_controls` | true | Volume sync, stop-pauses-Tidal, and Home Assistant media buttons |
+| `group_volume` | true | The volume and mute from the Tidal app apply to all players of the group. Off: only to the chosen player itself, for example when a Home Assistant automation passes it on to the others |
 | `audio_route` | airplay | `airplay`: through Music Assistant's AirPlay Receiver, with song info. `vban`: through VBAN Receivers, no song info, about 1.5 s less delay |
 | `log_level` | 3 | Detail level of the Tidal program's log (0 to 6) |
 

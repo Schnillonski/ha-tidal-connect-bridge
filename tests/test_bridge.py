@@ -327,6 +327,18 @@ class Playing(BridgeTest):
         self.assertEqual(self.ma.players["p1"]["group_volume"], 20)
         self.assertEqual(self.ma.players["p1"]["volume_level"], 30)
 
+    def test_volume_of_only_the_leader(self):
+        self.mgr.options["group_volume"] = False
+        self.ma.players["p1"].update(group_members=["p1", "p2"], group_volume=70)
+        self.playing()
+        wait_for(lambda: self.tidal.commands("setVolumeMute"), what="the player's own volume")
+        self.assertEqual(self.tidal.commands("setVolumeMute")[0]["volume"]["level"], 0.3)
+        self.tidal.tell(command="setVolumeMute", volume={"level": 0.2, "mute": True})
+        wait_for(lambda: self.ma.players["p1"]["volume_muted"], what="the player to mute")
+        self.assertEqual(self.ma.players["p1"]["volume_level"], 20)
+        self.assertFalse(self.ma.players["p1"]["group_volume_muted"])
+        self.assertEqual(self.ma.count("players/cmd/group_volume"), 0)
+
     def test_player_without_volume(self):
         self.ma.players["p1"].update(volume_control="none", volume_level=None, group_volume=0)
         self.playing()

@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.9.0
+- New option `group_volume`: turn it off to let the volume from the Tidal app change only the chosen player, not the other players of its group.
+- Fixed: next to another add-on with its own mDNS service (for example a print server), the add-on kept renaming itself on the network, and its devices came and went in the Tidal app.
+
 ## 0.8.0
 New:
 - Runs on amd64 (x86_64) and on 64-bit-only ARM machines, with the Tidal program under emulation.

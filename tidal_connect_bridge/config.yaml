@@ -1,5 +1,5 @@
 name: Tidal Connect bridge
-version: "0.8.0"
+version: "0.9.0"
 slug: tidal_connect_bridge
 url: https://github.com/Schnillonski/ha-tidal-connect-bridge
 description: >-
@@ -23,6 +23,7 @@ options:
   ma_url: http://127.0.0.1:8095
   stop_after: 5
   tidal_controls: true
+  group_volume: true
   audio_route: airplay
   log_level: 3
 schema:
@@ -30,5 +31,6 @@ schema:
   ma_url: url
   stop_after: int(1,600)
   tidal_controls: bool
+  group_volume: bool
   audio_route: list(airplay|vban)
   log_level: int(0,6)
