@@ -1,7 +1,7 @@
 name: Tidal Connect bridge
 version: "0.8.0"
 slug: tidal_connect_bridge
-url: https://github.com/wg1337/ha-tidal-connect-bridge
+url: https://github.com/Schnillonski/ha-tidal-connect-bridge
 description: >-
   Shows Music Assistant players and groups as Tidal Connect devices in the Tidal app,
   each under its own name. Pick which ones on the add-on's sidebar page.

@@ -2,10 +2,12 @@
 
 A Home Assistant add-on that makes your [Music Assistant](https://music-assistant.io) players and groups show up as **Tidal Connect** speakers in the Tidal app. Pick a speaker in the app, and the music plays through Music Assistant, with song title, artist and cover art, volume sync, and working media buttons in Home Assistant.
 
+This is a fork of [wg1337/ha-tidal-connect-bridge](https://github.com/wg1337/ha-tidal-connect-bridge), with amd64 support and the player drop-down by [Kannick](https://github.com/Kannick/ha-tidal-connect-bridge). See the [changelog](tidal_connect_bridge/CHANGELOG.md) for what is different.
+
 ## Install
 
 1. In Home Assistant, go to **Settings → Add-ons → Add-on store → ⋮ → Repositories** and add:
-   `https://github.com/wg1337/ha-tidal-connect-bridge`
+   `https://github.com/Schnillonski/ha-tidal-connect-bridge`
 2. Install **Tidal Connect bridge**, enter your Music Assistant token on the **Configuration** tab, and start it.
 3. Open **Tidal Connect** in the sidebar and switch on the players you want in the Tidal app.
 
