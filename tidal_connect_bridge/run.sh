@@ -3,12 +3,22 @@
 set -u
 log() { echo "[bridge] $*"; }
 
-# x86_64: the 32-bit ARM program runs under qemu user emulation
-EMU=""
-[ "$(uname -m)" = x86_64 ] && EMU=qemu-arm-static
-if ! $EMU /armhf/lib/ld-linux-armhf.so.3 --library-path /armhf/lib/arm-linux-gnueabihf /armhf/bin/true >/dev/null 2>&1; then
-  log "ERROR: this machine cannot run the 32-bit Tidal Connect program${EMU:+ (with $EMU)}."
+# The Tidal program is a 32-bit ARM program. A Raspberry Pi 4 or 5 runs it directly; x86_64 machines and
+# 64-bit-only ARM ones (Apple Silicon, many servers) run it under qemu user emulation.
+LOADER=/armhf/lib/ld-linux-armhf.so.3
+LIBS=/armhf/lib/arm-linux-gnueabihf:/armhf/usr/lib/arm-linux-gnueabihf:/armhf/lib:/armhf/usr/lib
+runs() { $1 $LOADER --library-path "$LIBS" /armhf/bin/true >/dev/null 2>&1; }
+if runs ""; then
+  export TIDAL_EMULATOR=""
+elif runs qemu-arm-static; then
+  export TIDAL_EMULATOR=qemu-arm-static
+  log "this machine can't run 32-bit ARM programs itself: running Tidal Connect under emulation"
+else
+  log "ERROR: this machine cannot run the 32-bit Tidal Connect program, not even under emulation."
   sleep infinity
+fi
+if [ "$(getconf PAGESIZE)" != 4096 ]; then
+  log "WARNING: this kernel uses $(getconf PAGESIZE)-byte memory pages. The Tidal Connect program needs 4096."
 fi
 
 # mDNS: the Tidal app finds devices through it

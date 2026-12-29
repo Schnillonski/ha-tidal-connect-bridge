@@ -1,0 +1,20 @@
+configuration:
+  ma_token:
+    name: Music-Assistant-Token
+    description: Ein langlebiges Zugriffstoken, in Music Assistant im eigenen Profil erstellt. Erforderlich.
+  ma_url:
+    name: Adresse von Music Assistant
+    description: Die Vorgabe passt, wenn Music Assistant als Add-on auf diesem Gerät läuft.
+  stop_after:
+    name: Stopp nach Stille (Sekunden)
+    description: Der Player wird gestoppt, wenn von Tidal so lange nichts kommt, zum Beispiel nach dem Trennen. Eine Pause wird stattdessen als Pause angezeigt.
+  tidal_controls:
+    name: Lautstärke und Tasten
+    description: Lautstärke abgleichen, Tidal pausieren, wenn der Player gestoppt wird, und die Medientasten von Home Assistant an Tidal weitergeben.
+  audio_route:
+    name: Audioweg
+    description: "airplay: mit Titel, Cover und Position. vban: ohne Titelanzeige, dafür rund 1,5 Sekunden weniger Verzögerung."
+  log_level:
+    name: Protokollstufe des Tidal-Programms
+    description: 0 bis 6.
+network: {}

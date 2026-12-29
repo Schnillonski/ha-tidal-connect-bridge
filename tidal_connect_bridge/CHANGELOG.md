@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.8.0
+New:
+- Runs on amd64 (x86_64) and on 64-bit-only ARM machines, with the Tidal program under emulation.
+- The sidebar page has a drop-down for all players at once and offers to set up Music Assistant's AirPlay Receiver.
+- A pause in Tidal shows as a pause in Music Assistant (2.11 or newer) and Home Assistant.
+- Song length and position are shown.
+- Volume and mute from the Tidal app apply to the whole group.
+- Renaming a player in Music Assistant renames its Tidal device.
+- `ma_url` may point to another machine.
+
+Fixed:
+- A failed request to Music Assistant could remove other players from its AirPlay Receiver.
+- Switching in Tidal from a speaker to a group with that speaker stopped the music, and music the add-on didn't start could be stopped.
+- Changing the selection paused Tidal on other players.
+- The first moment of a song was cut off.
+- For 10 minutes after a reboot, a pause didn't stop the player.
+- Devices are set up as soon as Music Assistant is there when it starts later than the add-on.
+- VBAN Receivers were created twice when Music Assistant was still loading.
+- Media buttons no longer reach Tidal while the player plays something else.
+- Errors when saving stay visible on the page.
+- The Tidal program no longer gets the add-on's access tokens, and its image is pinned to a fixed version.
+
 ## 0.7.0
 - First public release.
 - Uses only the device certificate that comes with the Tidal Connect image; the `certificate` option is gone.

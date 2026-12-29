@@ -1,0 +1,37 @@
+name: Test
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      matrix:
+        python: ["3.11", "3.x"]  # the add-on's version, and the newest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - run: python -W ignore -m unittest discover -v -s tests
+
+  image:
+    strategy:
+      matrix:
+        runner: [ubuntu-latest, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker build -t bridge tidal_connect_bridge
+      - name: 32-bit ARM programs run in it
+        run: |
+          docker run --rm bridge sh -c 'L="/armhf/lib/ld-linux-armhf.so.3 --library-path /armhf/lib/arm-linux-gnueabihf"
+            $L /armhf/bin/true 2>/dev/null || qemu-arm-static $L /armhf/bin/true'
+          docker image ls bridge

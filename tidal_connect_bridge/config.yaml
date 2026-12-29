@@ -1,5 +1,5 @@
 name: Tidal Connect bridge
-version: "0.7.0"
+version: "0.8.0"
 slug: tidal_connect_bridge
 url: https://github.com/wg1337/ha-tidal-connect-bridge
 description: >-
@@ -11,6 +11,7 @@ arch:
 startup: application
 boot: auto
 init: false
+timeout: 20
 host_network: true
 homeassistant_api: true
 ingress: true

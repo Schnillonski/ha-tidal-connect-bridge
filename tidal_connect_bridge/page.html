@@ -29,7 +29,7 @@
   .name { font-weight: 600; overflow-wrap: anywhere; }
   .meta { color: var(--muted); font-size: 13px; overflow-wrap: anywhere; }
   .dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 6px; vertical-align: middle; background: var(--muted); }
-  .dot.ready { background: var(--ok); } .dot.playing { background: var(--accent); } .dot.error { background: var(--err); } .dot.starting { background: var(--warn); }
+  .dot.ready { background: var(--ok); } .dot.playing, .dot.paused { background: var(--accent); } .dot.paused { opacity: .5; } .dot.error { background: var(--err); } .dot.starting { background: var(--warn); }
   .err { color: var(--err); font-size: 13px; overflow-wrap: anywhere; }
   .switch { position: relative; width: 46px; height: 26px; flex: none; }
   .switch input { opacity: 0; width: 0; height: 0; }
@@ -103,6 +103,7 @@ const savingEl = document.getElementById("saving");
 let data = {players: []};
 let draft = null;   // Set of player_ids while the dropdown is open or being saved
 let saving = false;
+let saveError = "";  // stays visible until the next try; the regular refresh only knows data.error
 
 const STATE_TEXT = {
   starting: "Starting…", ready: "Visible in Tidal", playing: "Playing from Tidal", paused: "Paused", error: "Problem", off: "Off"
@@ -155,8 +156,8 @@ function render() {
   leadEl.textContent = "Choose the Music Assistant players and groups that show up in the Tidal app, each under its own name. " +
     (data.route === "vban" ? "Each one gets its own VBAN Receiver in Music Assistant automatically (audio_route: vban, no song info)."
                            : "AirPlay is switched on for them in Music Assistant automatically.");
-  bannerEl.hidden = !data.error;
-  bannerEl.textContent = data.error || "";
+  bannerEl.textContent = saveError || data.error || "";
+  bannerEl.hidden = !bannerEl.textContent;
   renderField();
   if (!menuEl.hidden) renderMenu();
   renderList();
@@ -192,7 +193,7 @@ async function post(path, body) {
 async function save(ids) {
   const current = new Set(data.players.filter(p => p.enabled).map(p => p.player_id));
   if (ids.size === current.size && [...ids].every(id => current.has(id))) { draft = null; render(); return; }
-  saving = true; savingEl.textContent = savingText(); savingEl.hidden = false; renderField();
+  saving = true; saveError = ""; savingEl.textContent = savingText(); savingEl.hidden = false; renderField();
   try {
     const body = {players: [...ids].map(id => ({player_id: id, name: (byId(id) || {}).name || id}))};
     let res = await post("api/selection", body);
@@ -204,9 +205,9 @@ async function save(ids) {
         res = await post("api/selection", body);
       }
     }
-    if (!res.ok) { bannerEl.hidden = false; bannerEl.textContent = res.error; } else { bannerEl.hidden = true; }
+    if (!res.ok) saveError = "Not saved: " + res.error;
   } catch (e) {
-    bannerEl.hidden = false; bannerEl.textContent = "Request failed: " + e;
+    saveError = "Request failed: " + e;
   } finally {
     saving = false; savingEl.hidden = true; draft = null;
     savingEl.textContent = savingText();

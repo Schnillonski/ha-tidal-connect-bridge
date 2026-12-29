@@ -88,8 +88,8 @@ HA_MEDIA_SERVICES = {"media_next_track", "media_previous_track", "media_pause", 
 
 ARMHF = "/armhf"
 LOADER = f"{ARMHF}/lib/ld-linux-armhf.so.3"
-# On x86_64 the 32-bit ARM program runs under qemu user emulation; on ARM it runs natively.
-EMULATOR = ["qemu-arm-static"] if os.uname().machine in ("x86_64", "amd64") else []
+# run.sh sets this to qemu-arm-static on machines that can't run 32-bit ARM programs themselves
+EMULATOR = os.environ.get("TIDAL_EMULATOR", "").split()
 LIBS = ":".join(
     f"{ARMHF}{p}" for p in ("/lib/arm-linux-gnueabihf", "/usr/lib/arm-linux-gnueabihf", "/lib", "/usr/lib")
 )

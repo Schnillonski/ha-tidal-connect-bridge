@@ -13,8 +13,12 @@ Full instructions are on the add-on's **Documentation** tab ([DOCS.md](tidal_con
 
 ## Requirements
 
-- Home Assistant OS or Supervised on a **64-bit Raspberry Pi or other aarch64 machine that can run 32-bit ARM programs** (Raspberry Pi 4 and 5 can), or on an **amd64 (x86_64)** machine, where the Tidal program runs under emulation.
-- Music Assistant 2.x with the **AirPlay Receiver** plugin.
+- Home Assistant OS or Supervised on a **64-bit Raspberry Pi or other aarch64 machine that can run 32-bit ARM programs** (Raspberry Pi 4 and 5 can), or on an **amd64 (x86_64)** or 64-bit-only ARM machine, where the Tidal program runs under emulation.
+- Music Assistant 2.10 or newer with the **AirPlay Receiver** plugin.
+
+## Development
+
+`python3 -m unittest discover -s tests` runs the tests. They need nothing but Python 3.11 or newer on Linux: Music Assistant, its AirPlay receivers and the Tidal program are replaced by stand-ins in `tests/`.
 
 ## Disclaimer
 
