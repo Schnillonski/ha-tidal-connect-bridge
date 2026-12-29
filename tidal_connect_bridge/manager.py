@@ -24,6 +24,7 @@ from __future__ import annotations
 import array
 import base64
 import hashlib
+import http.client
 import json
 import random
 import os
@@ -36,7 +37,9 @@ import subprocess
 import sys
 import threading
 import time
+import traceback
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -44,6 +47,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 DATA_DIR = os.environ.get("BRIDGE_DATA", "/data")
 OPTIONS_FILE = os.path.join(DATA_DIR, "options.json")
 TARGETS_FILE = os.path.join(DATA_DIR, "targets.json")
+CLEANUP_FILE = os.path.join(DATA_DIR, "cleanup.json")  # removed devices that MA still has receivers for
 RUN_DIR = os.environ.get("BRIDGE_RUN", "/tmp/tidal-bridge")
 PAGE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "page.html")
 
@@ -64,12 +68,21 @@ VOLUME_ECHO_GUARD_SECONDS = 3.0  # ignore MA's volume right after we set it from
 
 AIRPLAY_FRAMES_PER_PACKET = 352
 AIRPLAY_LATENCY_FRAMES = 22050 + RATE  # what classic AirPlay senders use (1.5 s)
+AIRPLAY_FIRST_FRAME = 1 << 30  # start here, so that song positions never count below zero
 NTP_EPOCH_OFFSET = 0x83AA7E80  # seconds from 1900 (NTP) to 1970 (Unix)
-AIRPLAY_RETRY_SECONDS = 5  # reconnect after MA's AirPlay receiver restarted
+AIRPLAY_START_SILENCE_SECONDS = 1.0
+AIRPLAY_RETRY_SECONDS = 2  # reconnect after MA's AirPlay receiver restarted
 RELEASE_GRACE_SECONDS = 10  # MA may take a while to start a group; don't mistake that for a stop
 RESUME_AFTER_SECONDS = 8  # Tidal still playing this long after MA stopped: start MA again
-PAUSE_HOLD_SECONDS = 600  # after a pause from HA, a play from HA within this time resumes Tidal
+POSITION_JUMP_SECONDS = 3.0  # tell MA the song position again when it is this far off
+SETUP_FLOW_SECONDS = 60  # give up adding a provider in MA after this long
+RETRY_SECONDS = 5  # first wait before asking an unreachable MA again (then longer each time)
+MAINTAIN_SECONDS = 60  # how often to look for renamed players
+NEVER = float("-inf")  # "a long time ago" for time.monotonic(), which starts at 0 at boot
+PAUSE_HOLD_SECONDS = 600  # after a pause, a play from HA within this time resumes Tidal
 HA_WEBSOCKET = os.environ.get("BRIDGE_HA_WS", "ws://supervisor/core/websocket")
+# the kinds of MA players that can play a source (not lights, displays, ...)
+PLAYABLE_TYPES = {"player", "group", "stereo_pair", "multi_channel"}
 HA_MEDIA_SERVICES = {"media_next_track", "media_previous_track", "media_pause", "media_play",
                      "media_play_pause"}
 
@@ -114,6 +127,25 @@ def lan_interface() -> str:
     except OSError:
         pass
     return "eth0"
+
+
+def is_own_address(host: str) -> bool:
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.bind((socket.gethostbyname(host), 0))
+        return True
+    except OSError:
+        return False
+
+
+def own_address_towards(host: str) -> str:
+    """The address this machine uses to talk to host."""
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.connect((host, 9))  # sends nothing
+            return s.getsockname()[0]
+    except OSError:
+        return "127.0.0.1"
 
 
 def listening_ports() -> dict[int, set[str]]:
@@ -182,13 +214,19 @@ class MusicAssistant:
             with urllib.request.urlopen(req, timeout=20) as resp:
                 raw = resp.read()
         except urllib.error.HTTPError as err:
+            if err.code == 401:
+                raise RuntimeError("Music Assistant doesn't accept the token. Create a new one in Music Assistant "
+                                   "and set it on the add-on's Configuration tab") from err
             detail = err.read().decode(errors="replace")[:300]
             raise RuntimeError(f"{command}: HTTP {err.code} {detail}") from err
-        except (urllib.error.URLError, OSError) as err:
-            raise RuntimeError(f"{command}: cannot reach Music Assistant at {self.url} ({err})") from err
+        except (OSError, http.client.HTTPException) as err:
+            raise RuntimeError(f"cannot reach Music Assistant at {self.url} ({err})") from err
         if not raw:
             return None
-        data = json.loads(raw)
+        try:
+            data = json.loads(raw)
+        except ValueError as err:
+            raise RuntimeError(f"no Music Assistant API at {self.url}: check the ma_url option") from err
         if isinstance(data, dict) and "error_code" in data:
             raise RuntimeError(f"{command}: {data.get('details') or data}")
         return data
@@ -197,7 +235,7 @@ class MusicAssistant:
         """Players and groups a person would pick (no hidden protocol sub-players)."""
         result = []
         for p in self.call("players/all") or []:
-            if p.get("type") == "protocol" or p.get("hidden") or p.get("enabled") is False:
+            if (p.get("type") or "player") not in PLAYABLE_TYPES or p.get("hidden") or p.get("enabled") is False:
                 continue
             name = str(p.get("display_name") or p.get("name") or "")
             if str(p.get("provider", "")).startswith("airplay") and "Music Assistant" in name:
@@ -208,50 +246,68 @@ class MusicAssistant:
                     "name": p.get("display_name") or p.get("name") or p.get("player_id"),
                     "type": p.get("type") or "player",
                     "available": p.get("available", True),
+                    "legacy_ids": p.get("legacy_ids") or [],  # ids it had before MA merged players
                 }
             )
         result.sort(key=lambda x: (x["type"] != "group", str(x["name"]).lower()))
         return result
 
-    def vban_instance_ids(self) -> set[str]:
-        return {p["instance_id"] for p in (self.call("providers") or []) if p.get("domain") == "vban_receiver"}
+    def setup_provider(self, domain: str, values: dict) -> str:
+        """Add a provider through MA's setup flow and return its instance id.
 
-    def create_vban_receiver(self, stream_name: str, port: int) -> str:
-        """Add a VBAN Receiver instance through MA's setup flow and return its instance id."""
-        before = self.vban_instance_ids()
-        step = self.call("config/providers/setup", provider_domain="vban_receiver") or {}
-        values = {
+        Some providers are added without a question, others show a form first, and that
+        differs between MA versions (the AirPlay Receiver asks for its players since 2.11)."""
+        step = self.call("config/providers/setup", provider_domain=domain) or {}
+        flow_id = step.get("flow_id")
+        deadline = time.monotonic() + SETUP_FLOW_SECONDS
+        submitted = False
+        while time.monotonic() < deadline:
+            kind = str(step.get("type", "")).lower()
+            if kind == "finish":
+                instance_id = (step.get("result") or {}).get("instance_id")
+                if instance_id:
+                    return str(instance_id)
+                break
+            if kind == "abort":
+                if step.get("reason") == "already_configured":
+                    raise RuntimeError(f"Music Assistant already has the {domain} plugin, but it isn't running. "
+                                       "Switch it on under Settings > Plugins in Music Assistant")
+                raise RuntimeError(f"Music Assistant did not add the {domain} plugin: {step.get('reason')}")
+            if kind == "form" and not submitted:
+                submitted = True
+                asked = {e.get("key") for e in step.get("entries") or []}
+                step = self.call("config/flows/submit", flow_id=flow_id,
+                                 values={k: v for k, v in values.items() if k in asked or not asked}) or {}
+            elif kind in ("progress", "working"):
+                time.sleep(1)
+                step = self.call("config/flows/get", flow_id=flow_id) or {}
+            else:
+                break
+        try:  # don't leave a half-finished setup behind in MA
+            self.call("config/flows/abort", flow_id=flow_id)
+        except RuntimeError:
+            pass
+        problem = step.get("errors") or f"unexpected step {step.get('step_id') or step.get('type')!r}"
+        raise RuntimeError(f"could not add the {domain} plugin in Music Assistant: {problem}")
+
+    def vban_instance_ids(self) -> set[str]:
+        """All VBAN Receivers in MA's settings, also those that aren't loaded (yet)."""
+        found = self.call("config/providers", provider_domain="vban_receiver")
+        if not isinstance(found, list):
+            raise RuntimeError("Music Assistant did not list its VBAN Receivers")
+        return {str(p["instance_id"]) for p in found}
+
+    def create_vban_receiver(self, stream_name: str, port: int, sender_host: str) -> str:
+        """Add a VBAN Receiver instance and return its instance id."""
+        return self.setup_provider("vban_receiver", {
             "bind_port": port,
             "vban_stream_name": stream_name,
-            "sender_host": "127.0.0.1",
+            "sender_host": sender_host,
             "audio_format": "S16LE",
             "sample_rate": RATE,
             "audio_channels": CHANNELS,
             "bind_ip": "0.0.0.0",
-        }
-        for _ in range(4):
-            stype = str(step.get("type", "")).lower()
-            if stype == "form":
-                step = self.call("config/flows/submit", flow_id=step["flow_id"], values=values) or {}
-                if step.get("errors"):
-                    raise RuntimeError(f"Music Assistant rejected the VBAN Receiver settings: {step['errors']}")
-                continue
-            if stype in ("progress", "working"):
-                time.sleep(1)
-                step = self.call("config/flows/get", flow_id=step["flow_id"]) or {}
-                continue
-            break
-        result = step.get("result") or {}
-        if result.get("instance_id"):
-            return result["instance_id"]
-        if str(step.get("type", "")).lower() == "abort":
-            raise RuntimeError(f"Music Assistant aborted adding a VBAN Receiver: {step.get('reason')}")
-        for _ in range(10):  # older MA: find the new instance in the provider list
-            new = self.vban_instance_ids() - before
-            if new:
-                return new.pop()
-            time.sleep(1)
-        raise RuntimeError(f"could not create a VBAN Receiver in Music Assistant (last step: {step})")
+        })
 
     def airplay_receiver_id(self) -> str | None:
         for p in self.call("providers") or []:
@@ -259,27 +315,15 @@ class MusicAssistant:
                 return p.get("instance_id")
         return None
 
-    def setup_airplay_receiver(self) -> str:
-        """Add MA's AirPlay Receiver plugin (it needs no input) and return its instance id."""
-        step = self.call("config/providers/setup", provider_domain="airplay_receiver") or {}
-        result = step.get("result") or {}
-        if result.get("instance_id"):
-            return str(result["instance_id"])
-        if str(step.get("type", "")).lower() == "abort":
-            if step.get("reason") == "already_configured":
-                raise RuntimeError(
-                    "Music Assistant already has an AirPlay Receiver, but it isn't running. "
-                    "Switch it on under Settings > Plugins in Music Assistant"
-                )
-            raise RuntimeError(f"Music Assistant did not add the AirPlay Receiver: {step.get('reason')}")
-        raise RuntimeError(f"could not add the AirPlay Receiver in Music Assistant (last step: {step})")
-
     def airplay_connected_players(self, instance_id: str) -> list[str]:
-        try:
-            value = self.call("config/providers/get_value", instance_id=instance_id, key="connected_players")
-        except RuntimeError:
+        """Raises when MA can't tell: an error must never look like an empty list, because the
+        list is written back with our players added, which would drop all the others."""
+        value = self.call("config/providers/get_value", instance_id=instance_id, key="connected_players")
+        if value is None:
             return []
-        return [str(v) for v in value] if isinstance(value, list) else []
+        if not isinstance(value, list):
+            raise RuntimeError("Music Assistant did not list the players of its AirPlay Receiver")
+        return [str(v) for v in value]
 
     def set_airplay_connected_players(self, instance_id: str, players: list[str]) -> None:
         self.call(
@@ -332,7 +376,7 @@ def airplay_receiver_ports(instance_id: str, player_ids) -> dict[str, int]:
     return ports
 
 
-def browse_airplay_port(name: str) -> int | None:
+def browse_airplay_port(name: str) -> tuple[str, int] | None:
     """Look the receiver up by its advertised name over mDNS (fallback if the port rule differs)."""
     try:
         out = subprocess.run(
@@ -341,17 +385,20 @@ def browse_airplay_port(name: str) -> int | None:
     except (OSError, subprocess.SubprocessError):
         return None
     for line in out.splitlines():
-        f = line.split(";")
-        if len(f) > 8 and f[0] == "=" and unescape_avahi(f[3]).split("@", 1)[-1] == name:
+        f = line.split(";")  # a ";" in a name comes as \059
+        if len(f) > 8 and f[0] == "=" and f[2] == "IPv4" and unescape_avahi(f[3]).split("@", 1)[-1] == name:
             try:
-                return int(f[8])
+                return f[7], int(f[8])
             except ValueError:
                 pass
     return None
 
 
 def unescape_avahi(text: str) -> str:
-    return re.sub(r"\\(\d{3})", lambda m: chr(int(m.group(1))), text)
+    """avahi-browse writes special characters as \\ddd, one per UTF-8 byte ("K\\195\\188che")."""
+    def one(m: re.Match) -> bytes:
+        return bytes([int(m[1]) & 0xFF]) if len(m[1]) == 3 else m[1]
+    return re.sub(rb"\\(\d{3}|.)", one, text.encode()).decode(errors="replace")
 
 
 def port_open(host: str, port: int) -> bool:
@@ -370,7 +417,7 @@ class AirPlaySender:
     """Minimal classic AirPlay (RAOP) sender: 44.1 kHz 16-bit stereo ALAC (stored uncompressed), no encryption.
 
     Speaks just enough RTSP/RTP for shairport-sync (which MA's AirPlay Receiver runs):
-    ANNOUNCE (ALAC), SETUP, RECORD, SET_PARAMETER (song info and cover art), TEARDOWN,
+    ANNOUNCE (ALAC), SETUP, RECORD, SET_PARAMETER (song info, position and cover art), TEARDOWN,
     answers timing requests and sends a sync packet every second.
     """
 
@@ -434,13 +481,13 @@ class AirPlaySender:
 
     def _udp(self) -> socket.socket:
         s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        s.bind(("0.0.0.0", 0))
+        s.bind((self.local_ip, 0))
         self.socks.append(s)
         return s
 
     def start(self) -> None:
         self.rtsp = socket.create_connection((self.host, self.port), timeout=5)
-        local_ip = self.rtsp.getsockname()[0]
+        self.local_ip = local_ip = self.rtsp.getsockname()[0]
         self.uri = f"rtsp://{local_ip}/{self.session_id}"
         self.timing, self.control, self.audio = self._udp(), self._udp(), self._udp()
         with self.lock:
@@ -486,7 +533,7 @@ class AirPlaySender:
 
     @property
     def rtptime(self) -> int:
-        return (self.head_ts - self.start_ts + AIRPLAY_LATENCY_FRAMES) & 0xFFFFFFFF
+        return (self.head_ts - self.start_ts + AIRPLAY_FIRST_FRAME + AIRPLAY_LATENCY_FRAMES) & 0xFFFFFFFF
 
     # -- UDP side
     def _timing_loop(self) -> None:
@@ -548,8 +595,20 @@ class AirPlaySender:
         self.seq = (self.seq + 1) & 0xFFFF
         self.head_ts += len(pcm_le) // FRAME_BYTES
 
+    def flush(self) -> None:
+        """Pause: no more audio for now. MA (2.11 and newer) then shows the player as paused."""
+        with self.lock:
+            self._request("FLUSH", headers={"Session": self.session,
+                                            "RTP-Info": f"seq={self.seq};rtptime={self.rtptime}"})
+
+    def resume(self) -> None:
+        """Go on after flush(): the timeline went on during the pause."""
+        self.head_ts = max(self.head_ts, ntp_to_frames(ntp_now()))
+        self.first_packet = True
+
     # -- song info
-    def set_metadata(self, title: str, artist: str, album: str, artwork: bytes | None) -> None:
+    def set_metadata(self, title: str, artist: str, album: str, artwork: bytes | None,
+                     duration: float | None = None) -> None:
         items = b""
         if title:
             items += dmap_tag("minm", title.encode())
@@ -557,6 +616,8 @@ class AirPlaySender:
             items += dmap_tag("asar", artist.encode())
         if album:
             items += dmap_tag("asal", album.encode())
+        if duration:
+            items += dmap_tag("astm", struct.pack(">I", int(duration * 1000)))
         with self.lock:
             if self.closed.is_set() or not self.rtsp:
                 return
@@ -567,6 +628,17 @@ class AirPlaySender:
             if artwork:
                 kind = "image/png" if artwork[:4] == b"\x89PNG" else "image/jpeg"
                 self._request("SET_PARAMETER", headers=info, body=artwork, content_type=kind)
+
+    def set_position(self, position: float, duration: float) -> None:
+        """Tell the receiver where in the song we are: RTP times of its start, now, and its end."""
+        with self.lock:
+            if self.closed.is_set() or not self.rtsp:
+                return
+            now = self.rtptime
+            start = now - int(position * RATE)
+            text = f"progress: {start}/{now}/{start + int(duration * RATE)}\r\n"
+            self._request("SET_PARAMETER", headers={"Session": self.session}, body=text.encode(),
+                          content_type="text/parameters")
 
     def close(self) -> None:
         with self.lock:
@@ -598,6 +670,7 @@ class Target:
         self.name = name
         self.slot = slot
         self.vban_id = vban_id
+        self.ma_id = player_id  # its id in MA now; differs after MA merged it into another player
         self.ws_port = WEBSOCKET_PORT_BASE + slot
         self.vban_port = VBAN_PORT_BASE + slot
         self.stream_name = f"tidal-{slot}"
@@ -605,17 +678,20 @@ class Target:
         self.fifo = os.path.join(self.home, "audio.fifo")
         self.state = "starting"
         self.error = ""
+        self.setup_error = ""  # why MA has no receiver for this device (yet)
+        self.setup_pending = False
         self._stop = threading.Event()
+        self._restart = threading.Event()  # restart the Tidal program on purpose (new name)
         self._proc: subprocess.Popen | None = None
         self._threads: list[threading.Thread] = []
         self.control = TidalControl(self)
         self.streaming = False  # Tidal audio is flowing
-        self.started_at = 0.0  # when we last asked MA to play this device
+        self.started_at = NEVER  # when we last asked MA to play this device
         self.released = False  # MA moved on (stopped / other source): don't stop it again
-        self.released_at = 0.0
-        self.last_loud = 0.0  # last time real (non-silent) audio came from Tidal
+        self.released_at = NEVER
+        self.last_loud = NEVER  # last time real (non-silent) audio came from Tidal
         self.restart_requested = threading.Event()  # start MA playback again (e.g. after a takeover)
-        self.ha_paused_at = 0.0  # last pause pressed in Home Assistant and sent to Tidal
+        self.ha_paused_at = NEVER  # last pause pressed in Home Assistant and sent to Tidal
         self.sender: AirPlaySender | None = None
         # The Tidal program can crash when its control socket is used before it has finished
         # starting (seen under qemu on x86_64), so the control thread waits for this.
@@ -624,13 +700,15 @@ class Target:
         self.song: dict = {}  # latest song info from Tidal
         self.song_lock = threading.Lock()
         self.song_seq = 0
+        self.position = (0.0, 0.0)  # seconds into the song, and when that was
+        self.advancing = False  # the song is running (not paused)
 
     def to_dict(self) -> dict:
         return {"player_id": self.player_id, "name": self.name, "slot": self.slot, "vban_id": self.vban_id,
                 "route": self.route, "airplay_added": self.airplay_added}
 
     def status(self) -> dict:
-        return {"state": self.state, "error": self.error, "port": self.ws_port}
+        return {"state": self.state, "error": self.error or self.setup_error, "port": self.ws_port}
 
     # -- lifecycle
     def start(self) -> None:
@@ -649,23 +727,49 @@ class Target:
         if self.mgr.options.get("tidal_controls", True):
             workers.append(self.control.run)
         for fn in workers:
-            t = threading.Thread(target=fn, daemon=True, name=f"{fn.__name__}-{self.slot}")
+            t = threading.Thread(target=self._keep_running, args=(fn,), daemon=True, name=f"{fn.__name__}-{self.slot}")
             t.start()
             self._threads.append(t)
         via = "MA's AirPlay Receiver" if self.route == "airplay" else f"VBAN port {self.vban_port}"
         log(f"[{self.name}] Tidal Connect device on port {self.ws_port}, audio via {via}")
 
-    def stop(self) -> None:
-        self._stop.set()
-        if self._proc and self._proc.poll() is None:
-            self._proc.terminate()
+    def _keep_running(self, fn) -> None:
+        """Run a worker; an unexpected error must not end it silently while the page says all is well."""
+        while not self._stop.is_set():
             try:
-                self._proc.wait(5)
-            except subprocess.TimeoutExpired:
-                self._proc.kill()
-        if self.state == "playing" and not self.released:
-            self._ma(lambda ma: ma.call("players/cmd/stop", player_id=self.player_id))
+                fn()
+                return
+            except Exception:  # noqa: BLE001
+                log(f"[{self.name}] unexpected error, continuing in 5s:\n{traceback.format_exc()}")
+                self._stop.wait(5)
+
+    def stop(self) -> None:
+        was_playing = self.streaming and not self.released
+        self._stop.set()
+        self._end_program()
+        for t in self._threads:  # they still hold the pipe, the sockets and the AirPlay session
+            t.join(3)
+        if was_playing:
+            self._stop_player()
+        self.streaming = False
         self.state = "off"
+
+    def _end_program(self) -> None:
+        proc = self._proc
+        if not proc or proc.poll() is not None:
+            return
+        proc.terminate()
+        try:
+            proc.wait(5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+
+    def rename(self, name: str) -> None:
+        """Announce the device under a new name (the Tidal program only reads it when it starts)."""
+        self.name = name
+        self._restart.set()
+        self._end_program()
 
     # -- Tidal program
     def _command(self) -> list[str]:
@@ -693,9 +797,13 @@ class Target:
         return cmd
 
     def _run_program(self) -> None:
-        env = {**os.environ, "HOME": self.home}
+        # it is reachable from the LAN and doesn't need the add-on's access tokens
+        env = {k: v for k, v in os.environ.items() if "TOKEN" not in k} | {"HOME": self.home}
         while not self._stop.is_set():
             self.program_ready.clear()
+            self._restart.clear()
+            if os.path.exists(self.control.path):  # left behind by a crash
+                os.remove(self.control.path)
             self.program_started_at = time.monotonic()
             try:
                 self._proc = subprocess.Popen(
@@ -709,27 +817,50 @@ class Target:
             if self.state in ("starting", "error") and not self.streaming:
                 self.state, self.error = "ready", ""
             assert self._proc.stdout
-            for line in self._proc.stdout:
-                line = line.rstrip()
-                if "STARTED TidalConnect services" in line:
-                    self.program_ready.set()
-                if line and not NOISE.match(line):
-                    print(f"[{self.name}] {line}", flush=True)
+            with self._proc.stdout as output:
+                for line in output:
+                    line = line.rstrip()
+                    if "STARTED TidalConnect services" in line:
+                        self.program_ready.set()
+                    if line and not NOISE.match(line):
+                        print(f"[{self.name}] {line}", flush=True)
             code = self._proc.wait()
             if self._stop.is_set():
                 return
+            if self._restart.is_set():
+                self._stop.wait(2)  # time for the old name to disappear from the network
+                continue
             self.state, self.error = "error", f"Tidal program exited (code {code}), restarting"
             log(f"[{self.name}] {self.error}")
             self._stop.wait(10)
 
     # -- audio streaming
-    def _ma(self, fn) -> None:
+    def _ma(self, fn, show: bool = True) -> None:
+        """Ask MA to do something; show=False keeps a failure out of the sidebar page."""
         try:
             if self.mgr.ma.token:
                 fn(self.mgr.ma)
         except RuntimeError as err:
-            self.error = str(err)
+            if show:
+                self.error = str(err)
             log(f"[{self.name}] {err}")
+
+    def plays_us(self, player: dict) -> bool:
+        """False when MA plays something else than this device's audio on the player."""
+        source = str(player.get("active_source") or "")
+        if self.route == "airplay" and "://" in source:
+            # all devices share the AirPlay Receiver, and a speaker shows the source of the group
+            # it plays in: "<instance>://audio_source/<player>" must be about this very player
+            return source.startswith(f"{self.mgr.airplay_id}://") and source.endswith(f"/{self.player_id}")
+        mine = self.mgr.airplay_id if self.route == "airplay" else self.vban_id
+        return not (mine and source and mine not in source)
+
+    def _stop_player(self) -> None:
+        """Stop the player, unless other music was started on it in the meantime."""
+        def work(ma: MusicAssistant) -> None:
+            if self.plays_us(ma.call("players/get", player_id=self.player_id) or {}):
+                ma.call("players/cmd/stop", player_id=self.player_id)
+        self._ma(work)
 
     def _start_player(self) -> None:
         self.started_at, self.released = time.monotonic(), False
@@ -748,16 +879,16 @@ class Target:
         """MA's AirPlay Receiver starts the player itself, but only when its receiver goes from idle
         to active. When Tidal resumes within ~10 s of a stop (or MA stopped the player while the
         session stayed open), that never happens, so check and start the player ourselves."""
-        apid = self.mgr.find_airplay()
-        if not apid or not self.mgr.ma.token:
-            return
         self._stop.wait(4)
         if self._stop.is_set() or not self.streaming:
             return
         try:
+            apid = self.mgr.find_airplay()
+            if not apid:
+                return
             p = self.mgr.ma.call("players/get", player_id=self.player_id) or {}
             state = str(p.get("playback_state") or p.get("state") or "")
-            if state == "playing" and apid in str(p.get("active_source") or ""):
+            if state == "playing" and self.plays_us(p):
                 return
             log(f"[{self.name}] MA didn't start {self.name} by itself: starting it")
             self.mgr.ma.call("player_queues/play_media", queue_id=self.player_id,
@@ -765,15 +896,28 @@ class Target:
         except RuntimeError as err:
             log(f"[{self.name}] could not start {self.name}: {err}")
 
+    def _check_paused(self) -> None:
+        """MA before 2.11 doesn't know that an AirPlay sender can pause: stop the player there."""
+        self._stop.wait(6)
+        if self.state == "paused" and not self._stop.is_set():
+            def work(ma: MusicAssistant) -> None:
+                p = ma.call("players/get", player_id=self.player_id) or {}
+                if self.state == "paused" and self.plays_us(p) \
+                        and str(p.get("playback_state") or p.get("state") or "") == "playing":
+                    ma.call("players/cmd/stop", player_id=self.player_id)
+            self._ma(work)
+
     # -- song info (AirPlay route only)
-    def set_song(self, title: str, artist: str, album: str, image_url: str | None) -> None:
+    def set_song(self, title: str, artist: str, album: str, image_url: str | None, duration: float | None) -> None:
         """Called from the control thread; the cover download runs in the background."""
         with self.song_lock:
             self.song_seq += 1
             seq = self.song_seq
+        self.position, self.advancing = (0.0, time.monotonic()), True
 
         def work() -> None:
-            song = {"title": title, "artist": artist, "album": album, "image_url": image_url, "artwork": None}
+            song = {"title": title, "artist": artist, "album": album, "image_url": image_url, "artwork": None,
+                    "duration": duration}
             previous = self.song
             if previous and previous.get("image_url") == image_url:
                 song["artwork"] = previous.get("artwork")
@@ -792,22 +936,55 @@ class Target:
         if not sender or not song:
             return
         try:
-            sender.set_metadata(song["title"], song["artist"], song["album"], song["artwork"])
+            sender.set_metadata(song["title"], song["artist"], song["album"], song["artwork"], song["duration"])
         except (OSError, ConnectionError) as err:
             log(f"[{self.name}] could not send song info: {err}")
+        self._push_position()
 
-    def _airplay_port(self) -> int:
-        ma, apid = self.mgr.ma, self.mgr.find_airplay()
+    def position_now(self) -> float:
+        at, since = self.position
+        return at + (time.monotonic() - since if self.advancing else 0.0)
+
+    def set_position(self, seconds: float) -> None:
+        """Tidal says where in the song it is; pass that on if MA's own count would be off."""
+        off = abs(seconds - self.position_now())
+        self.position = (seconds, time.monotonic())
+        if off > POSITION_JUMP_SECONDS:
+            self.push_position()
+
+    def set_advancing(self, advancing: bool) -> None:
+        self.position, self.advancing = (self.position_now(), time.monotonic()), advancing
+        if advancing:
+            self.push_position()
+
+    def push_position(self) -> None:
+        threading.Thread(target=self._push_position, daemon=True, name=f"position-{self.slot}").start()
+
+    def _push_position(self) -> None:
+        sender, song = self.sender, self.song
+        if not sender or not song or not song["duration"]:
+            return
+        # what is heard now left Tidal one AirPlay delay ago
+        heard = self.position_now() - AIRPLAY_LATENCY_FRAMES / RATE
+        try:
+            sender.set_position(min(max(heard, 0.0), song["duration"]), song["duration"])
+        except (OSError, ConnectionError) as err:
+            log(f"[{self.name}] could not send the song position: {err}")
+
+    def _airplay_address(self) -> tuple[str, int]:
+        ma, apid = self.mgr.ma, self.mgr.find_airplay(refresh=True)
         if not apid:
             raise RuntimeError("no AirPlay Receiver plugin in Music Assistant")
-        connected = ma.airplay_connected_players(apid)
-        port = airplay_receiver_ports(apid, connected).get(self.player_id)
-        if port and port_open("127.0.0.1", port):
-            return port
+        port = airplay_receiver_ports(apid, ma.airplay_connected_players(apid)).get(self.player_id)
+        host = self.mgr.ma_host()
+        # MA may let the receivers listen on its LAN address only (its AirPlay 2 mode)
+        for address in dict.fromkeys((host, own_address_towards("192.0.2.1") if host == "127.0.0.1" else host)):
+            if port and port_open(address, port):
+                return address, port
         name = ma.airplay_publish_name(apid, self.name)
-        port = browse_airplay_port(name)
-        if port:
-            return port
+        found = browse_airplay_port(name)
+        if found:
+            return found
         raise RuntimeError(f"can't find the AirPlay receiver \"{name}\" of Music Assistant")
 
     # -- audio streaming
@@ -819,7 +996,7 @@ class Target:
         rfd = os.open(self.fifo, os.O_RDONLY | os.O_NONBLOCK)
         keep_wfd = os.open(self.fifo, os.O_WRONLY | os.O_NONBLOCK)  # never see EOF between tracks
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        dest = ("127.0.0.1", self.vban_port)
+        dest = [("127.0.0.1", self.vban_port)]
         name = self.stream_name.encode("ascii")[:16].ljust(16, b"\x00")
         silence = bytes(packet_bytes)
         st = {"counter": 0, "clock": 0.0, "frames": 0}
@@ -838,7 +1015,7 @@ class Target:
                     "<4sBBBB16sL", b"VBAN", VBAN_SR_44100, FRAMES_PER_PACKET - 1, CHANNELS - 1, VBAN_INT16,
                     name, st["counter"] & 0xFFFFFFFF,
                 )
-                sock.sendto(header + payload, dest)
+                sock.sendto(header + payload, dest[0])
             st["counter"] += 1
             st["frames"] += frames_per_packet
             ahead = (st["clock"] + st["frames"] / RATE - PREFILL_SECONDS) - time.monotonic()
@@ -850,7 +1027,9 @@ class Target:
                 self.sender.close()
                 self.sender = None
 
-        next_try = [0.0]
+        next_try = [NEVER]
+        lost = [False]  # there was a session already since Tidal started playing
+        paused = False  # told MA that Tidal is paused
 
         def ensure_airplay() -> None:
             """Open the AirPlay session, or reopen it if MA's receiver went away (e.g. it restarted)."""
@@ -860,10 +1039,11 @@ class Target:
             if now < next_try[0]:
                 return
             next_try[0] = now + AIRPLAY_RETRY_SECONDS
-            reconnect = self.sender is not None
+            reconnect = lost[0]
+            lost[0] = True
             end_airplay()
             try:
-                sender = AirPlaySender("127.0.0.1", self._airplay_port(), str(self.slot))
+                sender = AirPlaySender(*self._airplay_address(), str(self.slot))
                 sender.start()
             except (OSError, ConnectionError, RuntimeError, KeyError, ValueError) as err:
                 self.state, self.error = "error", f"AirPlay: {err}"
@@ -874,8 +1054,8 @@ class Target:
                 self.state, self.error = "playing", ""
             what = "reconnected" if reconnect else "streaming"
             log(f"[{self.name}] {what} to MA's AirPlay receiver on port {sender.port}")
-            if reconnect:
-                self.started_at, self.released = time.monotonic(), False
+            self.started_at = time.monotonic()  # MA starts the player for every new session
+            self.released = False
             threading.Thread(target=self._push_song, daemon=True).start()
 
         try:
@@ -885,22 +1065,38 @@ class Target:
                     self.restart_requested.clear()
                     log(f"[{self.name}] Tidal is playing but {self.name} isn't: starting it again")
                     threading.Thread(target=self._start_player, daemon=True).start()
-                if playing and airplay:
+                if playing and airplay and not paused:
                     ensure_airplay()
                 now = time.monotonic()
                 if not ready:
                     if playing:
-                        held = now - self.ha_paused_at < PAUSE_HOLD_SECONDS and not self.released
+                        tidal_paused = airplay and self.control.connected and self.control.tidal_state == "PAUSED"
+                        held = not self.released and (now - self.ha_paused_at < PAUSE_HOLD_SECONDS or (
+                            tidal_paused and now - last_data < PAUSE_HOLD_SECONDS))
+                        if paused and not self.sender.alive():
+                            held = False  # MA's receiver went away; a new session starts when Tidal goes on
+                        if tidal_paused and held and not paused and self.sender \
+                                and now - last_data > AIRPLAY_LATENCY_FRAMES / RATE:
+                            # (the silence sent until now let the end of the music through)
+                            try:
+                                self.sender.flush()
+                            except (OSError, ConnectionError) as err:
+                                log(f"[{self.name}] could not pause: {err}")
+                                self.sender.failed = True
+                            else:
+                                paused, self.state = True, "paused"
+                                log(f"[{self.name}] Tidal paused")
+                                threading.Thread(target=self._check_paused, daemon=True).start()
                         if now - last_data > stop_after and not held:
-                            playing = self.streaming = False
+                            playing = self.streaming = paused = False
                             self.state = "ready"
                             end_airplay()
                             if self.released:
                                 log(f"[{self.name}] Tidal silent for {stop_after:.0f}s")
                             else:
                                 log(f"[{self.name}] Tidal silent for {stop_after:.0f}s: stopping {self.name}")
-                                self._ma(lambda ma: ma.call("players/cmd/stop", player_id=self.player_id))
-                        else:
+                                self._stop_player()
+                        elif not paused:
                             due = (now - st["clock"] + PREFILL_SECONDS) * RATE
                             while st["frames"] + frames_per_packet <= due:
                                 send(silence)
@@ -913,16 +1109,31 @@ class Target:
                     continue
                 if chunk.count(0) != len(chunk):
                     self.last_loud = time.monotonic()
+                elif paused and self.control.tidal_state == "PAUSED":
+                    continue  # still paused
+                if paused:
+                    paused, self.state = False, "playing"
+                    self.sender.resume()
+                    st["clock"], st["frames"] = time.monotonic(), 0
+                    self.started_at = time.monotonic()
+                    log(f"[{self.name}] Tidal goes on")
+                    threading.Thread(target=self._start_player, daemon=True).start()
                 if not playing:
                     playing = self.streaming = True
                     self.state, self.error = "playing", ""
                     st["clock"], st["frames"] = time.monotonic(), 0
                     if airplay:
-                        next_try[0] = 0.0
+                        next_try[0], lost[0] = NEVER, False
                         ensure_airplay()
                         st["clock"] = time.monotonic()
                         threading.Thread(target=self._start_player, daemon=True).start()
+                        # MA needs a moment to start the player; without this the song's first second is lost
+                        # (Tidal waits meanwhile, so this doesn't add to the delay later on)
+                        while self.sender and st["frames"] < AIRPLAY_START_SILENCE_SECONDS * RATE \
+                                and not self._stop.is_set():
+                            send(silence)
                     else:
+                        dest[0] = (self.mgr.ma_host(), self.vban_port)
                         starter = threading.Thread(target=self._start_player, daemon=True)
                         starter.start()
                         deadline = time.monotonic() + START_SILENCE_SECONDS
@@ -953,6 +1164,8 @@ def pick_image_url(images) -> str | None:
 
 
 def fetch_image(url: str) -> bytes | None:
+    if not url.startswith(("https://", "http://")):  # urllib would also open file:// and such
+        return None
     try:
         with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "tidal-connect-bridge"}),
                                     timeout=10) as resp:
@@ -982,7 +1195,8 @@ class TidalControl:
         self.tidal_state = ""  # IDLE / BUFFERING / PLAYING / PAUSED
         self.level: int | None = None  # last volume (0..100) both sides agree on
         self.muted: bool | None = None
-        self.from_tidal_at = 0.0
+        self.from_tidal_at = NEVER
+        self.is_group = False  # a group player, or currently the leader of a synced group
         self.connected = False
         self.away_polls = 0  # polls in a row that saw MA play something else / nothing
         self.last_media: tuple | None = None
@@ -1035,6 +1249,16 @@ class TidalControl:
 
     # -- main loop
     def run(self) -> None:
+        try:
+            self._run()
+        finally:
+            self.connected = False
+            with self.send_lock:
+                if self.sock:
+                    self.sock.close()
+                    self.sock = None
+
+    def _run(self) -> None:
         t = self.t
         next_poll = 0.0
         while not t._stop.is_set():
@@ -1059,7 +1283,10 @@ class TidalControl:
                     raise ConnectionError("closed")
                 buf += chunk
                 for msg in self.unframe(buf):
-                    self.handle(msg)
+                    try:
+                        self.handle(msg)
+                    except (TypeError, ValueError, AttributeError, KeyError) as err:
+                        log(f"[{t.name}] didn't understand Tidal's {msg.get('command')}: {err}")
             except socket.timeout:
                 pass
             except OSError:
@@ -1092,20 +1319,27 @@ class TidalControl:
                 if pct != self.level:
                     self.level, self.from_tidal_at = pct, time.monotonic()
                     log(f"[{t.name}] Tidal volume {pct}%")
-                    # group_volume: for a group or a sync leader the whole group follows, like MA's
-                    # group slider; for a single player it is the same as volume_set
-                    t._ma(lambda ma: ma.call("players/cmd/group_volume", player_id=t.player_id, volume_level=pct))
+                    # for a group or a sync leader the whole group follows, like MA's group slider
+                    command = "group_volume" if self.is_group else "volume_set"
+                    t._ma(lambda ma: ma.call(f"players/cmd/{command}", player_id=t.player_id, volume_level=pct),
+                          show=False)
             if isinstance(mute, bool) and mute != self.muted:
                 first = self.muted is None
                 self.muted, self.from_tidal_at = mute, time.monotonic()
                 if mute or not first:  # a first "not muted" report changes nothing
-                    t._ma(lambda ma: ma.call("players/cmd/volume_mute", player_id=t.player_id, muted=mute))
+                    command = "group_volume_mute" if self.is_group else "volume_mute"
+                    t._ma(lambda ma: ma.call(f"players/cmd/{command}", player_id=t.player_id, muted=mute), show=False)
         elif cmd == "notifyPlayerStatusChanged":
             state = msg.get("playerState") or msg.get("state")
+            progress = msg.get("progress")  # milliseconds, like the song's duration
+            if isinstance(progress, (int, float)) and not isinstance(progress, bool) and progress >= 0:
+                t.set_position(progress / 1000)
             if isinstance(state, str) and state != self.tidal_state:
                 self.tidal_state = state
                 if state == "PLAYING":
-                    t.ha_paused_at = 0.0
+                    t.ha_paused_at = NEVER
+                if state in ("PLAYING", "PAUSED", "IDLE", "STOPPED"):  # (BUFFERING says nothing new)
+                    t.set_advancing(state == "PLAYING")
                 if state == "PLAYING" and t.streaming and t.released:
                     t.restart_requested.set()
         elif cmd == "notifySessionState":
@@ -1120,13 +1354,15 @@ class TidalControl:
                 if isinstance(artists, list):
                     artists = ", ".join(str(a.get("name", a) if isinstance(a, dict) else a) for a in artists)
                 image_url = pick_image_url(meta.get("images"))
-                key = (meta.get("title"), artists, meta.get("albumTitle"), image_url)
+                duration = meta.get("duration")  # milliseconds
+                duration = duration / 1000 if isinstance(duration, (int, float)) and duration > 0 else None
+                key = (meta.get("title"), artists, meta.get("albumTitle"), image_url, duration)
                 if key == self.last_media:  # Tidal reports each song twice
                     return
                 self.last_media = key
                 log(f"[{t.name}] now playing: {meta.get('title')}" + (f" - {artists}" if artists else ""))
                 t.set_song(str(meta.get("title") or ""), str(artists or ""), str(meta.get("albumTitle") or ""),
-                           image_url)
+                           image_url, duration)
 
     # -- Home Assistant buttons -> Tidal
     def on_ha_button(self, service: str) -> bool:
@@ -1138,6 +1374,9 @@ class TidalControl:
         active = t.streaming and not t.released  # Tidal is what this player is playing right now
         resumable = self.tidal_state in ("PAUSED", "IDLE", "STOPPED", "") and \
             now - t.ha_paused_at < PAUSE_HOLD_SECONDS
+        if (active or resumable) and self.tidal_state != "PLAYING" and self._plays_other_music():
+            t.ha_paused_at = NEVER  # the button is meant for that music now, not for Tidal
+            return False
         if service == "media_play_pause":
             service = "media_pause" if active and self.tidal_state == "PLAYING" else "media_play"
         if service in ("media_next_track", "media_previous_track") and (active or resumable):
@@ -1147,7 +1386,7 @@ class TidalControl:
             t.ha_paused_at = now
         elif service == "media_play" and (resumable or (active and self.tidal_state == "PAUSED")):
             command = "play"
-            t.ha_paused_at = 0.0
+            t.ha_paused_at = NEVER
             if t.released and t.streaming:  # (a stopped stream starts MA anyway when audio comes)
                 t.restart_requested.set()
         else:
@@ -1156,6 +1395,13 @@ class TidalControl:
             f"sending {command} to Tidal")
         self.send(command)
         return True
+
+    def _plays_other_music(self) -> bool:
+        try:
+            p = self.t.mgr.ma.call("players/get", player_id=self.t.player_id) or {}
+        except RuntimeError:
+            return False
+        return str(p.get("playback_state") or p.get("state") or "") == "playing" and not self.t.plays_us(p)
 
     # -- MA -> Tidal
     def on_player_started(self) -> None:
@@ -1171,9 +1417,13 @@ class TidalControl:
         except RuntimeError:
             return
         now = time.monotonic()
-        # group_volume covers groups and sync leaders (loudest member) and equals volume_level otherwise
-        level = p.get("group_volume") if p.get("group_volume") is not None else p.get("volume_level")
-        muted = p.get("volume_muted")
+        self.is_group = p.get("type") == "group" or bool(p.get("group_members"))
+        level, muted = p.get("volume_level"), p.get("volume_muted")
+        if self.is_group and p.get("group_volume") is not None:
+            level = p.get("group_volume")
+            muted = p.get("group_volume_muted", muted)
+        if not self.is_group and p.get("volume_control") == "none":
+            level = None  # this player has no volume: leave the app's slider alone
         if isinstance(level, (int, float)) and now - self.from_tidal_at > VOLUME_ECHO_GUARD_SECONDS:
             level = int(round(level))
             if force_volume or level != self.level or (isinstance(muted, bool) and muted != self.muted):
@@ -1182,17 +1432,20 @@ class TidalControl:
                     self.muted = muted
                 self.send("setVolumeMute", volume={"level": level / 100.0, "mute": bool(self.muted)})
         # MA no longer playing this device (stopped in MA/HA, or switched to other music): pause Tidal
-        if t.streaming and not t.released and now - t.started_at > RELEASE_GRACE_SECONDS:
+        # (not while MA's AirPlay Receiver restarts: that happens with every change of its settings)
+        connected = t.route != "airplay" or (t.sender is not None and t.sender.alive())
+        if not connected:
+            self.away_polls = 0
+        elif t.streaming and not t.released and now - t.started_at > RELEASE_GRACE_SECONDS:
             state = str(p.get("playback_state") or p.get("state") or "")
-            source = str(p.get("active_source") or "")
-            mine = t.mgr.airplay_id if t.route == "airplay" else t.vban_id
-            moved_on = bool(p) and bool((mine and source and mine not in source) or state in ("idle", "off"))
+            moved_on = bool(p) and (not t.plays_us(p) or state in ("idle", "off"))
             self.away_polls = self.away_polls + 1 if moved_on else 0
             if self.away_polls >= 2:
                 self.away_polls = 0
                 t.released, t.released_at = True, now
-                log(f"[{t.name}] stopped in Music Assistant: pausing Tidal")
-                self.send("pause")
+                if self.tidal_state != "PAUSED":
+                    log(f"[{t.name}] stopped in Music Assistant: pausing Tidal")
+                    self.send("pause")
         # Tidal kept (or started) playing after MA stopped, e.g. someone took the device over or
         # pressed play again in the app: start MA again instead of playing into the void
         elif t.streaming and t.released and now - t.released_at > RESUME_AFTER_SECONDS \
@@ -1299,15 +1552,14 @@ class HAButtons:
         threading.Thread(target=self.run, daemon=True, name="ha-buttons").start()
 
     def run(self) -> None:
-        delay = 5
+        self.delay = 5
         while True:
             try:
                 self.session()
-                delay = 5
             except (OSError, ConnectionError, ValueError, RuntimeError) as err:
-                log(f"Home Assistant connection: {err}; retrying in {delay}s")
-            time.sleep(delay)
-            delay = min(delay * 2, 120)
+                log(f"Home Assistant connection: {err}; retrying in {self.delay}s")
+            time.sleep(self.delay)
+            self.delay = min(self.delay * 2, 120)
 
     def session(self) -> None:
         ws = HAWebSocket(HA_WEBSOCKET)
@@ -1322,6 +1574,7 @@ class HAButtons:
             ws.send({"id": 2, "type": "subscribe_events", "event_type": "call_service"})
             ws.send({"id": 3, "type": "subscribe_events", "event_type": "entity_registry_updated"})
             next_id = 4
+            self.delay = 5
             log("watching Home Assistant's media buttons for Tidal devices")
             while True:
                 msg = ws.recv()
@@ -1354,7 +1607,7 @@ class HAButtons:
             ids = [i.strip() for i in ids.split(",")]
         for entity_id in ids:
             player_id = self.entities.get(entity_id)
-            t = self.mgr.targets.get(player_id) if player_id else None
+            t = self.mgr.target_of(player_id) if player_id else None
             if t:
                 try:
                     t.control.on_ha_button(str(data["service"]))
@@ -1368,186 +1621,234 @@ class Manager:
         self.options = load_json(OPTIONS_FILE, {})
         self.ma = MusicAssistant(str(self.options.get("ma_url") or "http://127.0.0.1:8095"), str(self.options.get("ma_token") or ""))
         self.lan_if = lan_interface()
-        self.lock = threading.Lock()
+        self.lock = threading.Lock()  # held while devices are added, removed or set up in MA
         self.targets: dict[str, Target] = {}
+        self.removed: list[Target] = []  # switched off, but still to be cleaned up in MA
         self.route = "vban" if str(self.options.get("audio_route", "airplay")) == "vban" else "airplay"
         self.airplay_id: str | None = None
+        self.stopping = threading.Event()
 
-    def find_airplay(self) -> str | None:
-        """The AirPlay Receiver plugin's instance id (looked up again if it was missing)."""
-        if not self.airplay_id and self.ma.token:
-            try:
-                self.airplay_id = self.ma.airplay_receiver_id()
-            except RuntimeError as err:
-                log(f"Music Assistant not reachable ({err})")
+    def ma_host(self) -> str:
+        """Where to send audio: 127.0.0.1, unless ma_url points to another machine."""
+        host = urllib.parse.urlsplit(self.ma.url).hostname or "127.0.0.1"
+        return "127.0.0.1" if is_own_address(host) else host
+
+    def find_airplay(self, refresh: bool = False) -> str | None:
+        """The AirPlay Receiver plugin's instance id, None if MA doesn't have it (running).
+
+        Raises RuntimeError when MA can't be asked, which is not the same as "not there"."""
+        if refresh or not self.airplay_id:
+            self.airplay_id = self.ma.airplay_receiver_id()
         return self.airplay_id
 
-    def connect_airplay(self, t: "Target") -> None:
-        """Make sure MA's AirPlay Receiver runs a receiver for this player."""
-        apid = self.find_airplay()
-        if not apid:
-            raise RuntimeError(
-                "the AirPlay Receiver plugin isn't set up in Music Assistant. Add it under Settings > Plugins, "
-                "or set audio_route to vban on the add-on's Configuration tab"
-            )
-        players = self.ma.airplay_connected_players(apid)
-        if t.player_id not in players:
-            self.ma.set_airplay_connected_players(apid, [*players, t.player_id])
-            t.airplay_added = True
-            log(f"[{t.name}] added to MA's AirPlay Receiver")
+    def target_of(self, player_id: str) -> Target | None:
+        """The device of a player, also if MA gave the player a new id since."""
+        return self.targets.get(player_id) or next((t for t in self.targets.values() if t.ma_id == player_id), None)
 
+    # -- MA's side: every device needs a receiver in MA
+    def _update_airplay(self, add: list[Target], remove: list[Target]) -> None:
+        """Change which players MA's AirPlay Receiver runs a receiver for, in one settings change
+        (every change restarts the plugin, which briefly interrupts anything playing through it)."""
+        apid = self.find_airplay(refresh=True)
+        if not apid:
+            if add:
+                raise AirPlayReceiverMissing(
+                    "the AirPlay Receiver plugin isn't set up in Music Assistant. Add it under Settings > Plugins, "
+                    "or set audio_route to vban on the add-on's Configuration tab"
+                )
+            for t in remove:
+                t.airplay_added = False
+            return
+        before = self.ma.airplay_connected_players(apid)
+        drop = {t.player_id for t in remove if t.airplay_added}  # leave players the user added alone
+        new = [t for t in add if t.player_id not in before]
+        after = [p for p in before if p not in drop] + [t.player_id for t in new]
+        if after != before:
+            self.ma.set_airplay_connected_players(apid, after)
+            names = [f"+ {t.name}" for t in new] + [f"- {t.name}" for t in remove if t.airplay_added]
+            log(f"AirPlay Receiver in Music Assistant updated ({', '.join(names)})")
+        for t in new:
+            t.airplay_added = True
+        for t in remove:
+            t.airplay_added = False
+
+    def _setup_in_ma(self, targets: list[Target]) -> None:
+        """Give these devices their receiver on the current route, and clean up the other route's."""
+        if self.route == "airplay":
+            self._update_airplay(targets, [])
+            old = [t for t in targets if t.vban_id]
+            existing = self.ma.vban_instance_ids() if old else set()
+            for t in old:
+                if t.vban_id in existing:
+                    self.ma.remove_provider(t.vban_id)
+                t.vban_id = None
+        else:
+            existing = self.ma.vban_instance_ids()
+            for t in targets:
+                if t.vban_id not in existing:
+                    host = self.ma_host()
+                    sender = "127.0.0.1" if host == "127.0.0.1" else own_address_towards(host)
+                    t.vban_id = self.ma.create_vban_receiver(t.stream_name, t.vban_port, sender)
+                    log(f"[{t.name}] created VBAN Receiver {t.vban_id} in Music Assistant")
+            moved = [t for t in targets if t.airplay_added]
+            if moved:
+                self._update_airplay([], moved)
+        for t in targets:
+            t.setup_pending, t.setup_error = False, ""
+
+    def _clean_up_ma(self) -> None:
+        """Take the receivers of removed devices out of MA."""
+        existing = self.ma.vban_instance_ids() if any(t.vban_id for t in self.removed) else set()
+        for t in self.removed:
+            if t.vban_id in existing:
+                self.ma.remove_provider(t.vban_id)
+            t.vban_id = None
+        if any(t.airplay_added for t in self.removed):
+            self._update_airplay([], self.removed)
+        self.removed = []
+
+    # -- saved devices
     def save(self) -> None:
         save_json(TARGETS_FILE, [t.to_dict() for t in self.targets.values()])
+        save_json(CLEANUP_FILE, [t.to_dict() for t in self.removed])
 
     def restore(self) -> None:
+        """Start the saved devices right away; maintain() sets up their receivers in MA, which may
+        still be starting itself."""
         saved = load_json(TARGETS_FILE, [])
         if not saved:
             log("no Tidal Connect devices switched on yet: open the add-on's sidebar page to add some")
-        existing = set()
-        try:
-            existing = self.ma.vban_instance_ids()
-        except RuntimeError as err:
-            log(f"Music Assistant not reachable yet ({err}); starting devices anyway")
-        for item in saved:
-            t = Target(self, item["player_id"], item["name"], int(item["slot"]), item.get("vban_id"),
-                       item.get("route", "vban"), bool(item.get("airplay_added")))
-            if t.route != self.route:
-                log(f"[{t.name}] switching audio route from {t.route} to {self.route}")
-                self._switch_route(t, existing)
-            elif t.route == "airplay":
-                try:
-                    self.connect_airplay(t)
-                except RuntimeError as err:
-                    t.error = str(err)
-                    log(f"[{t.name}] {err}")
-            elif existing and t.vban_id not in existing:
-                log(f"[{t.name}] its VBAN Receiver is gone from Music Assistant, creating it again")
-                try:
-                    t.vban_id = self.ma.create_vban_receiver(t.stream_name, t.vban_port)
-                except RuntimeError as err:
-                    t.error = str(err)
-                    log(f"[{t.name}] {err}")
-            self.targets[t.player_id] = t
-            t.start()
-        self.save()
+        def load(item: dict) -> Target:
+            return Target(self, item["player_id"], item["name"], int(item["slot"]), item.get("vban_id"),
+                          self.route, bool(item.get("airplay_added")))
 
-    def _switch_route(self, t: "Target", existing: set) -> None:
-        try:
-            if self.route == "airplay":
-                self.connect_airplay(t)
-                if t.vban_id and t.vban_id in existing:
-                    self.ma.remove_provider(t.vban_id)
-                t.vban_id = None
-            else:
-                self._disconnect_airplay(t)
-                t.vban_id = self.ma.create_vban_receiver(t.stream_name, t.vban_port)
-            t.route = self.route
-        except RuntimeError as err:
-            t.error = str(err)
-            t.route = self.route
-            log(f"[{t.name}] {err}")
-
-    def _disconnect_airplay(self, t: "Target") -> None:
-        if not t.airplay_added or not self.find_airplay():
-            return
-        players = self.ma.airplay_connected_players(self.airplay_id)
-        if t.player_id in players:
-            self.ma.set_airplay_connected_players(self.airplay_id, [p for p in players if p != t.player_id])
-            log(f"[{t.name}] removed from MA's AirPlay Receiver")
-        t.airplay_added = False
-
-    def enable(self, player_id: str, name: str) -> Target:
         with self.lock:
-            if player_id in self.targets:
-                return self.targets[player_id]
-            used = {t.slot for t in self.targets.values()}
-            slot = next((i for i in range(MAX_TARGETS) if i not in used), None)
-            if slot is None:
-                raise RuntimeError(f"at most {MAX_TARGETS} Tidal Connect devices are supported")
-            t = Target(self, player_id, name, slot, None, self.route)
-            if self.route == "airplay":
-                self.connect_airplay(t)
-            else:
-                t.vban_id = self.ma.create_vban_receiver(t.stream_name, t.vban_port)
-                log(f"[{name}] created VBAN Receiver {t.vban_id} in Music Assistant")
-            self.targets[player_id] = t
-            self.save()
-            t.start()
-            log_listening_ports(15)
-            return t
+            self.removed = [load(item) for item in load_json(CLEANUP_FILE, [])]
+            for item in saved:
+                t = load(item)
+                if item.get("route", "vban") != self.route:
+                    log(f"[{t.name}] switching audio route from {item.get('route', 'vban')} to {self.route}")
+                t.setup_pending = True
+                self.targets[t.player_id] = t
+                t.start()
 
+    def maintain(self) -> None:
+        """Background work: finish setting up devices in MA (retrying while MA is away) and follow
+        players that were renamed in MA."""
+        delay, last_error = RETRY_SECONDS, ""
+        while True:
+            pending = [t for t in self.targets.values() if t.setup_pending]
+            try:
+                if pending or self.removed:
+                    with self.lock:
+                        pending = [t for t in self.targets.values() if t.setup_pending]
+                        try:
+                            self._setup_in_ma(pending)
+                            self._clean_up_ma()
+                        finally:
+                            self.save()  # also what was done before an error
+                if self.targets:
+                    self.sync_players()
+                delay, last_error = MAINTAIN_SECONDS, ""
+            except RuntimeError as err:
+                for t in pending:
+                    t.setup_error = str(err)
+                if str(err) != last_error:
+                    last_error = str(err)
+                    log(f"{err}; trying again until it works")
+                delay = min(delay * 1.5, MAINTAIN_SECONDS)
+            except Exception:  # noqa: BLE001 - keep the watcher alive
+                log(f"unexpected error:\n{traceback.format_exc()}")
+                delay = MAINTAIN_SECONDS
+            if self.stopping.wait(delay):
+                return
+
+    def sync_players(self) -> None:
+        """Follow players that MA renamed or merged into another one."""
+        players = self.ma.players()
+        with self.lock:
+            renamed = False
+            for t in self.targets.values():
+                p = next((p for p in players if t.player_id == p["player_id"] or t.player_id in p["legacy_ids"]), None)
+                if not p:
+                    continue
+                t.ma_id = p["player_id"]
+                if p["available"] and str(p["name"]) != t.name and not t.streaming:
+                    log(f"[{t.name}] is now called {p['name']}")
+                    threading.Thread(target=t.rename, args=(str(p["name"]),), daemon=True).start()
+                    t.name, renamed = str(p["name"]), True
+            if renamed:
+                self.save()
+
+    # -- changes from the sidebar page
     def set_selection(self, wanted: dict[str, str]) -> None:
-        """Make exactly these players (player_id -> name) Tidal Connect devices.
-
-        With the AirPlay route, newly chosen players are added to MA's AirPlay Receiver and
-        players we added ourselves are taken out again, in one settings change (every change
-        restarts the receiver, which briefly interrupts anything playing through it)."""
+        """Make exactly these players (player_id -> name) Tidal Connect devices."""
         with self.lock:
-            add = [pid for pid in wanted if pid not in self.targets]
-            remove = [pid for pid in self.targets if pid not in wanted]
-            free = [i for i in range(MAX_TARGETS) if i not in {t.slot for p, t in self.targets.items() if p not in remove}]
+            keep = {t.player_id for t in map(self.target_of, wanted) if t}
+            gone = [t for pid, t in self.targets.items() if pid not in keep]
+            add = {pid: name for pid, name in wanted.items() if not self.target_of(pid)}
+            used = {t.slot for pid, t in self.targets.items() if pid in keep}
+            free = [i for i in range(MAX_TARGETS) if i not in used]
             if len(add) > len(free):
                 raise RuntimeError(f"at most {MAX_TARGETS} Tidal Connect devices are supported")
-            new = [Target(self, pid, wanted[pid], slot, None, self.route) for pid, slot in zip(add, free)]
-            if self.route == "airplay" and (new or remove):
-                apid = self.find_airplay()
-                if not apid:
-                    raise AirPlayReceiverMissing(
-                        "the AirPlay Receiver plugin isn't set up in Music Assistant. Add it under Settings > Plugins, "
-                        "or set audio_route to vban on the add-on's Configuration tab"
-                    )
-                before = self.ma.airplay_connected_players(apid)
-                after = [p for p in before if not (p in remove and self.targets[p].airplay_added)]
-                for t in new:
-                    if t.player_id not in after:
-                        after.append(t.player_id)
-                        t.airplay_added = True
-                if after != before:
-                    self.ma.set_airplay_connected_players(apid, after)
-                    changed = [t.name for t in new if t.airplay_added] + [self.targets[p].name for p in remove if p not in after]
-                    log(f"AirPlay Receiver in Music Assistant updated ({', '.join(changed)})")
-            elif self.route == "vban":
-                for t in new:
-                    t.vban_id = self.ma.create_vban_receiver(t.stream_name, t.vban_port)
-                    log(f"[{t.name}] created VBAN Receiver {t.vban_id} in Music Assistant")
-            gone = [self.targets.pop(pid) for pid in remove]
+            new = [Target(self, pid, name, slot, None, self.route) for (pid, name), slot in zip(add.items(), free)]
+            for t in new:  # back before it was cleaned up in MA: take over what is still there
+                for old in self.removed:
+                    if old.player_id == t.player_id:
+                        t.airplay_added, old.airplay_added = t.airplay_added or old.airplay_added, False
+            problem: RuntimeError | None = None
+            if self.route == "airplay" and new:
+                self._update_airplay(new, gone)  # add and remove in one change of MA's settings
+            for t in gone:
+                del self.targets[t.player_id]
+            self.removed += gone
+            self._stop_targets(gone)
             for t in new:
-                self.targets[t.player_id] = t
-            self.save()
-        for t in gone:
-            t.stop()
-            log(f"[{t.name}] Tidal Connect device removed")
-            if t.vban_id:
                 try:
-                    self.ma.remove_provider(t.vban_id)
-                except RuntimeError as err:
-                    log(f"[{t.name}] could not clean up in Music Assistant: {err}")
-        for t in new:
-            t.start()
+                    self._setup_in_ma([t])
+                except RuntimeError as err:  # keep (and save) the ones that worked
+                    problem = err
+                    break
+                self.targets[t.player_id] = t
+                t.start()
+            try:
+                self._clean_up_ma()
+            except RuntimeError as err:
+                log(f"could not clean up in Music Assistant, trying again later: {err}")
+            self.save()
         if new:
             log_listening_ports(15)
+        if problem:
+            raise problem
+
+    def _stop_targets(self, targets: list[Target]) -> None:
+        threads = [threading.Thread(target=t.stop, daemon=True) for t in targets]
+        for th in threads:
+            th.start()
+        for th in threads:
+            th.join(9)
+        for t in targets:
+            log(f"[{t.name}] Tidal Connect device stopped")
+
+    def enable(self, player_id: str, name: str) -> None:
+        self.set_selection({**{t.player_id: t.name for t in self.targets.values()}, player_id: name})
+
+    def disable(self, player_id: str) -> None:
+        t = self.target_of(player_id)
+        if t:
+            self.set_selection({o.player_id: o.name for o in self.targets.values() if o is not t})
 
     def setup_airplay(self) -> None:
         """Add MA's AirPlay Receiver plugin, after the user agreed on the sidebar page."""
-        if self.find_airplay():
-            return
-        self.airplay_id = self.ma.setup_airplay_receiver()
-        log(f"added the AirPlay Receiver plugin to Music Assistant ({self.airplay_id})")
-
-    def disable(self, player_id: str) -> None:
         with self.lock:
-            t = self.targets.pop(player_id, None)
-            if not t:
+            if self.find_airplay(refresh=True):
                 return
-            self.save()
-        t.stop()
-        log(f"[{t.name}] Tidal Connect device removed")
-        try:
-            if t.vban_id:
-                self.ma.remove_provider(t.vban_id)
-            self._disconnect_airplay(t)
-        except RuntimeError as err:
-            log(f"[{t.name}] could not clean up in Music Assistant: {err}")
+            self.airplay_id = self.ma.setup_provider("airplay_receiver", {"connected_players": []})
+            log(f"added the AirPlay Receiver plugin to Music Assistant ({self.airplay_id})")
+
+    def shutdown(self) -> None:
+        self.stopping.set()
+        self._stop_targets(list(self.targets.values()))
 
     def overview(self) -> dict:
         info: dict = {"token": bool(self.ma.token), "error": "", "players": [], "route": self.route}
@@ -1559,10 +1860,13 @@ class Manager:
             info["error"] = "No Music Assistant token set. Add one on the add-on's Configuration tab."
         seen = set()
         for p in players:
-            t = self.targets.get(p["player_id"])
-            seen.add(p["player_id"])
+            ids = (p["player_id"], *p.pop("legacy_ids"))
+            t = next((t for t in list(self.targets.values()) if t.player_id in ids), None)
+            if t:
+                seen.add(t.player_id)
+                t.ma_id = p["player_id"]
             info["players"].append({**p, "enabled": t is not None, **(t.status() if t else {})})
-        for pid, t in self.targets.items():  # enabled, but MA does not list it right now
+        for pid, t in list(self.targets.items()):  # enabled, but MA does not list it right now
             if pid not in seen:
                 info["players"].append(
                     {"player_id": pid, "name": t.name, "type": "player", "available": False, "enabled": True, **t.status()}
@@ -1576,6 +1880,8 @@ def make_handler(mgr: Manager):
     allowed = set(filter(None, os.environ.get("BRIDGE_ALLOWED_CLIENTS", "172.30.32.2,127.0.0.1").split(",")))
 
     class Handler(BaseHTTPRequestHandler):
+        timeout = 30  # don't let a silent connection hold a thread forever
+
         def log_message(self, *args):
             pass
 
@@ -1621,7 +1927,10 @@ def make_handler(mgr: Manager):
                 self.send_error(404)
                 return
             try:
-                data = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))) or b"{}")
+                size = int(self.headers.get("Content-Length", 0))
+                if size > 1_000_000:
+                    raise ValueError("request too large")
+                data = json.loads(self.rfile.read(size) or b"{}")
                 if path.endswith("/api/setup_airplay"):
                     mgr.setup_airplay()
                 elif path.endswith("/api/selection"):
@@ -1641,27 +1950,28 @@ def make_handler(mgr: Manager):
 
 
 def main() -> None:
+    # first of all: as the container's first process we would ignore these otherwise
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+    signal.signal(signal.SIGINT, lambda *_: sys.exit(0))
     os.makedirs(RUN_DIR, exist_ok=True)
     mgr = Manager()
     port = int(os.environ.get("BRIDGE_WEB_PORT", "8099"))
     server = ThreadingHTTPServer(("0.0.0.0", port), make_handler(mgr))
-    threading.Thread(target=server.serve_forever, daemon=True).start()
-    log(f"sidebar page ready (port {port}); announcing devices on {mgr.lan_if}")
-    mgr.restore()
-    HAButtons(mgr).start()
-    log_listening_ports(20)
-
-    def shutdown(*_):
-        for t in list(mgr.targets.values()):
-            t._stop.set()
-            if t._proc and t._proc.poll() is None:
-                t._proc.terminate()
-        sys.exit(0)
-
-    signal.signal(signal.SIGTERM, shutdown)
-    signal.signal(signal.SIGINT, shutdown)
-    while True:
-        time.sleep(3600)
+    try:
+        log(f"announcing devices on {mgr.lan_if}")
+        mgr.restore()
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        log(f"sidebar page ready (port {port})")
+        threading.Thread(target=mgr.maintain, daemon=True, name="maintain").start()
+        HAButtons(mgr).start()
+        log_listening_ports(20)
+        while True:
+            time.sleep(3600)
+    finally:
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        signal.signal(signal.SIGINT, signal.SIG_IGN)
+        log("stopping")
+        mgr.shutdown()
 
 
 if __name__ == "__main__":
