@@ -443,6 +443,36 @@ class Playing(BridgeTest):
         self.assertTrue(press("media_play"))
         wait_for(lambda: self.t.control.tidal_state == "PLAYING")
 
+    def test_stop_button_ends_the_connection(self):
+        press = self.t.control.on_ha_button
+        self.assertFalse(press("media_stop"))  # Tidal was never used here
+        self.playing()
+        self.assertTrue(press("media_stop"))
+        wait_for(lambda: self.tidal.commands("revokeResources"))
+        self.assertEqual(len(self.tidal.commands("pause")), 1)
+        wait_for(lambda: self.t.control.tidal_state == "IDLE")
+        wait_for(lambda: self.t.state == "ready", what="the stream to end")
+        self.assertFalse(press("media_play"))  # nothing to resume
+        self.assertFalse(press("media_stop"))
+        self.playing()  # the app can connect again
+
+    def test_stop_button_during_a_pause(self):
+        self.playing()
+        self.assertTrue(self.t.control.on_ha_button("media_pause"))
+        wait_for(lambda: self.t.state == "paused", what="the pause")
+        self.assertTrue(self.t.control.on_ha_button("media_stop"))
+        wait_for(lambda: self.tidal.commands("revokeResources"))
+        self.assertEqual(len(self.tidal.commands("pause")), 1)  # not paused a second time
+        wait_for(lambda: self.t.state == "ready", what="the stream to end")
+
+    def test_stop_button_for_other_music(self):
+        self.playing()
+        self.assertTrue(self.t.control.on_ha_button("media_pause"))
+        wait_for(lambda: self.t.control.tidal_state == "PAUSED")
+        self.ma.players["p1"].update(playback_state="playing", active_source="radio")
+        self.assertFalse(self.t.control.on_ha_button("media_stop"))
+        self.assertEqual(self.tidal.commands("revokeResources"), [])
+
     def test_buttons_for_other_music(self):
         self.playing()
         self.assertTrue(self.t.control.on_ha_button("media_pause"))

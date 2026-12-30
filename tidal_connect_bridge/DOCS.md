@@ -14,7 +14,7 @@ Each switched-on player gets:
 - automatic start and stop: when Tidal starts playing on it, Music Assistant plays it on that player, and after `stop_after` seconds of silence the player stops;
 - a pause in Tidal shows as a pause in Music Assistant (2.11 or newer) and Home Assistant, and can be ended from both sides for 10 minutes;
 - volume sync in both directions;
-- stop in Music Assistant or Home Assistant pauses Tidal;
+- stop in Music Assistant pauses Tidal, stop in Home Assistant ends the Tidal connection;
 - Home Assistant's media buttons (dashboard cards, automations, voice) control Tidal while Tidal plays on that player: next, previous, pause, play and play/pause.
 
 ## Requirements

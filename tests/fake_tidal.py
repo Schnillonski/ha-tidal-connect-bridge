@@ -91,6 +91,11 @@ def on_command(msg: dict) -> None:
     received.append({**msg, "at": time.time()})
     if msg.get("command") == "pause":
         pause()
+    elif msg.get("command") == "revokeResources":
+        playing.clear()
+        tone["pcm"] = b""  # the session is over: a "play" does nothing until the app connects again
+        tell({"command": "notifySessionState", "state": "IDLE"})
+        state("IDLE")
     elif msg.get("command") == "play" and tone["pcm"]:
         playing.set()
         state("PLAYING")

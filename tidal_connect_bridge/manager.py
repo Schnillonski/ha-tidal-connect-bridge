@@ -84,7 +84,7 @@ HA_WEBSOCKET = os.environ.get("BRIDGE_HA_WS", "ws://supervisor/core/websocket")
 # the kinds of MA players that can play a source (not lights, displays, ...)
 PLAYABLE_TYPES = {"player", "group", "stereo_pair", "multi_channel"}
 HA_MEDIA_SERVICES = {"media_next_track", "media_previous_track", "media_pause", "media_play",
-                     "media_play_pause"}
+                     "media_play_pause", "media_stop"}
 
 ARMHF = "/armhf"
 LOADER = f"{ARMHF}/lib/ld-linux-armhf.so.3"
@@ -1183,7 +1183,8 @@ class TidalControl:
     FF 02 <length, 2 bytes big-endian> <JSON> FF 03 and carries a "command" key.
     The program asks the controller to apply volume (setVolumeMute, level 0..1), to grant
     the audio output (requestResources), and reports playback state and track info.
-    The controller can send play / pause / next / previous / setVolumeMute back.
+    The controller can send play / pause / next / previous / setVolumeMute back, and
+    revokeResources, which takes the audio output away again and so ends the app's session.
     """
 
     def __init__(self, target: "Target") -> None:
@@ -1377,6 +1378,16 @@ class TidalControl:
         if (active or resumable) and self.tidal_state != "PLAYING" and self._plays_other_music():
             t.ha_paused_at = NEVER  # the button is meant for that music now, not for Tidal
             return False
+        if service == "media_stop":
+            if not (active or resumable):
+                return False
+            log(f"[{t.name}] stop pressed in Home Assistant: ending the Tidal connection")
+            t.ha_paused_at = NEVER  # nothing left that a play could resume
+            t.released, t.released_at = True, now  # HA stops the player itself
+            if self.tidal_state != "PAUSED":
+                self.send("pause")  # first, so that the music ends even if the session doesn't
+            self.send("revokeResources")
+            return True
         if service == "media_play_pause":
             service = "media_pause" if active and self.tidal_state == "PLAYING" else "media_play"
         if service in ("media_next_track", "media_previous_track") and (active or resumable):

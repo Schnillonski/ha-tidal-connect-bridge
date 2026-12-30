@@ -1,5 +1,8 @@
 # Changelog
 
+## 0.10.0
+- Stop in Home Assistant now ends the Tidal connection instead of only pausing Tidal: the app lets go of the device. Stop in Music Assistant still pauses.
+
 ## 0.9.0
 - New option `group_volume`: turn it off to let the volume from the Tidal app change only the chosen player, not the other players of its group.
 - Fixed: next to another add-on with its own mDNS service (for example a print server), the add-on kept renaming itself on the network, and its devices came and went in the Tidal app.
