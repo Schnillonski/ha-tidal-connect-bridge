@@ -14,7 +14,9 @@ add-on's sidebar page. For each such player it:
     starts/stops the player through MA's API. No song info (MA can't take it for VBAN).
 * acts as the Tidal program's "speaker controller" over its control socket: volume from
   the Tidal app goes to the MA player, the MA player's volume goes back to the app, and
-  stopping the player in MA pauses Tidal.
+  stopping the player in MA pauses Tidal,
+* takes the buttons pressed for that player, also on the speakers themselves, and passes
+  them on to Tidal: from MA's AirPlay Receiver (RemoteControl) and Home Assistant (HAButtons).
 
 Only the Python standard library is used.
 """
@@ -29,6 +31,7 @@ import json
 import random
 import os
 import re
+import secrets
 import select
 import signal
 import socket
@@ -80,11 +83,16 @@ RETRY_SECONDS = 5  # first wait before asking an unreachable MA again (then long
 MAINTAIN_SECONDS = 60  # how often to look for renamed players
 NEVER = float("-inf")  # "a long time ago" for time.monotonic(), which starts at 0 at boot
 PAUSE_HOLD_SECONDS = 600  # after a pause, a play from HA within this time resumes Tidal
+SAME_PRESS_SECONDS = 1.5  # one press can arrive from both MA and Home Assistant, at most this far apart
 HA_WEBSOCKET = os.environ.get("BRIDGE_HA_WS", "ws://supervisor/core/websocket")
 # the kinds of MA players that can play a source (not lights, displays, ...)
 PLAYABLE_TYPES = {"player", "group", "stereo_pair", "multi_channel"}
 HA_MEDIA_SERVICES = {"media_next_track", "media_previous_track", "media_pause", "media_play",
                      "media_play_pause", "media_stop"}
+TIDAL_COMMANDS = {"media_next_track": "next", "media_previous_track": "previous", "media_pause": "pause",
+                  "media_play": "play"}
+DACP_BUTTONS = {"nextitem": "media_next_track", "previtem": "media_previous_track", "pause": "media_pause",
+                "discrete-pause": "media_pause", "play": "media_play", "playpause": "media_play_pause"}
 
 ARMHF = "/armhf"
 LOADER = f"{ARMHF}/lib/ld-linux-armhf.so.3"
@@ -421,14 +429,14 @@ class AirPlaySender:
     answers timing requests and sends a sync packet every second.
     """
 
-    def __init__(self, host: str, port: int, label: str) -> None:
+    def __init__(self, host: str, port: int, label: str, dacp_id: str) -> None:
         self.host, self.port, self.label = host, port, label
         self.lock = threading.Lock()
         self.rtsp: socket.socket | None = None
         self.cseq = 0
         self.session_id = random.getrandbits(32)
-        self.dacp_id = "%016X" % random.getrandbits(64)
-        self.active_remote = str(random.getrandbits(32))
+        self.dacp_id = dacp_id  # where our RemoteControl is on the network
+        self.active_remote = str(secrets.randbits(32))  # and which device a button there is for
         self.seq = random.getrandbits(16)
         self.start_ts = 0
         self.head_ts = 0
@@ -1024,6 +1032,7 @@ class Target:
 
         def end_airplay() -> None:
             if self.sender:
+                self.mgr.remote.controls.pop(self.sender.active_remote, None)
                 self.sender.close()
                 self.sender = None
 
@@ -1042,14 +1051,16 @@ class Target:
             reconnect = lost[0]
             lost[0] = True
             end_airplay()
+            remote = self.mgr.remote
             try:
-                sender = AirPlaySender(*self._airplay_address(), str(self.slot))
+                sender = AirPlaySender(*self._airplay_address(), str(self.slot), remote.dacp_id)
                 sender.start()
             except (OSError, ConnectionError, RuntimeError, KeyError, ValueError) as err:
                 self.state, self.error = "error", f"AirPlay: {err}"
                 log(f"[{self.name}] {self.error}")
                 return
             self.sender = sender
+            remote.controls[sender.active_remote] = self.control
             if self.state == "error":
                 self.state, self.error = "playing", ""
             what = "reconnected" if reconnect else "streaming"
@@ -1201,6 +1212,8 @@ class TidalControl:
         self.connected = False
         self.away_polls = 0  # polls in a row that saw MA play something else / nothing
         self.last_media: tuple | None = None
+        self.press_lock = threading.Lock()
+        self.presses: list[tuple[set[str], str, float]] = []  # recent buttons: what they can mean, where from, when
 
     # -- framing
     @staticmethod
@@ -1365,7 +1378,49 @@ class TidalControl:
                 t.set_song(str(meta.get("title") or ""), str(artists or ""), str(meta.get("albumTitle") or ""),
                            image_url, duration)
 
-    # -- Home Assistant buttons -> Tidal
+    # -- buttons -> Tidal
+    def on_ma_button(self, service: str) -> bool:
+        """A button that MA passed on to its source, which is Tidal: pressed in MA or on a speaker."""
+        t = self.t
+        if not self.connected:
+            return False
+        meanings = self._meanings(service)
+        if self._is_same_press(meanings, "Music Assistant"):
+            return True
+        if service == "media_play_pause":
+            service = "media_pause" if self.tidal_state == "PLAYING" else "media_play"
+        if service == "media_pause":
+            t.ha_paused_at = time.monotonic()
+        elif service == "media_play":
+            t.ha_paused_at = NEVER
+        self._send_button(service, meanings, "Music Assistant")
+        return True
+
+    @staticmethod
+    def _meanings(service: str) -> set[str]:
+        """What a button can mean for Tidal. MA and we may each see play/pause as the other one of the two."""
+        return {"pause", "play"} if service == "media_play_pause" else {TIDAL_COMMANDS[service]}
+
+    def _is_same_press(self, meanings: set[str], origin: str, remember: bool = False) -> bool:
+        """Whether this press came in the other way already: HA shows us its buttons, and MA passes on the same ones."""
+        now = time.monotonic()
+        with self.press_lock:
+            self.presses = [p for p in self.presses if now - p[2] < SAME_PRESS_SECONDS]
+            same = next((p for p in self.presses if p[0] & meanings and p[1] != origin), None)
+            if same:
+                self.presses.remove(same)
+            elif remember:
+                self.presses.append((meanings, origin, now))
+            return same is not None
+
+    def _send_button(self, service: str, meanings: set[str], origin: str) -> None:
+        if self._is_same_press(meanings, origin, remember=True):
+            return  # it came in the other way just now
+        command = TIDAL_COMMANDS[service]
+        log(f"[{self.t.name}] {service.replace('media_', '').replace('_', ' ')} pressed in {origin}: "
+            f"sending {command} to Tidal")
+        self.send(command)
+
     def on_ha_button(self, service: str) -> bool:
         """A media button was pressed in HA for this player. Returns True when Tidal took it."""
         t = self.t
@@ -1388,23 +1443,22 @@ class TidalControl:
                 self.send("pause")  # first, so that the music ends even if the session doesn't
             self.send("revokeResources")
             return True
+        meanings = self._meanings(service)
+        if self._is_same_press(meanings, "Home Assistant"):
+            return True
         if service == "media_play_pause":
             service = "media_pause" if active and self.tidal_state == "PLAYING" else "media_play"
         if service in ("media_next_track", "media_previous_track") and (active or resumable):
-            command = "next" if service == "media_next_track" else "previous"
+            pass
         elif service == "media_pause" and active:
-            command = "pause"
             t.ha_paused_at = now
         elif service == "media_play" and (resumable or (active and self.tidal_state == "PAUSED")):
-            command = "play"
             t.ha_paused_at = NEVER
             if t.released and t.streaming:  # (a stopped stream starts MA anyway when audio comes)
                 t.restart_requested.set()
         else:
             return False
-        log(f"[{t.name}] {service.replace('media_', '').replace('_', ' ')} pressed in Home Assistant: "
-            f"sending {command} to Tidal")
-        self.send(command)
+        self._send_button(service, meanings, "Home Assistant")
         return True
 
     def _plays_other_music(self) -> bool:
@@ -1627,6 +1681,79 @@ class HAButtons:
                     log(f"[{t.name}] could not forward {data['service']}: {err}")
 
 
+# --------------------------------------------------------------------------- buttons in Music Assistant
+class RemoteControl:
+    """The remote control of an AirPlay sender (DACP), as an iPhone has it: one for all our devices.
+
+    MA's AirPlay Receiver sends the buttons here that were pressed for a player, in MA or on a speaker.
+    It finds us over mDNS by the DACP-ID of the AirPlay session. The session's Active-Remote token says
+    which device a button is for, and keeps out everybody who doesn't know it.
+    """
+
+    def __init__(self) -> None:
+        self.dacp_id = "%016X" % secrets.randbits(64)
+        self.controls: dict[str, TidalControl] = {}  # by the token of each open AirPlay session
+        self.server: ThreadingHTTPServer | None = None
+        self.announcer: subprocess.Popen | None = None
+        self.closed = threading.Event()
+
+    def start(self) -> None:
+        try:
+            port = self.serve()
+        except OSError as err:
+            log(f"no remote control for Music Assistant, buttons there won't reach Tidal: {err}")
+            return
+        threading.Thread(target=self._announce, args=(port,), daemon=True, name="dacp-announce").start()
+
+    def serve(self, host: str = "0.0.0.0") -> int:
+        remote = self
+
+        class Handler(BaseHTTPRequestHandler):
+            timeout = 10
+
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                self.send_response(remote.on_request(self.path, self.headers.get("Active-Remote", "")))
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+        self.server = ThreadingHTTPServer((host, 0), Handler)
+        threading.Thread(target=self.server.serve_forever, daemon=True, name="dacp").start()
+        return self.server.server_address[1]
+
+    def on_request(self, path: str, token: str) -> int:
+        """Handle a command and return the HTTP status that answers it."""
+        control = self.controls.get(token)
+        if not control:
+            return 403
+        service = DACP_BUTTONS.get(path.split("?")[0].removeprefix("/ctrl-int/1/"))
+        if not service:
+            return 404
+        return 204 if control.on_ma_button(service) else 503
+
+    def _announce(self, port: int) -> None:
+        """Keep the service on the network (Avahi forgets it when the program ends)."""
+        command = ["avahi-publish-service", f"iTunes_Ctrl_{self.dacp_id}", "_dacp._tcp", str(port)]
+        while not self.closed.is_set():
+            try:
+                self.announcer = subprocess.Popen(command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            except OSError as err:
+                log(f"can't announce the remote control, buttons in Music Assistant won't reach Tidal: {err}")
+                return
+            self.announcer.wait()
+            self.closed.wait(10)
+
+    def stop(self) -> None:
+        self.closed.set()
+        if self.announcer:
+            self.announcer.terminate()
+        if self.server:
+            self.server.shutdown()
+            self.server.server_close()
+
+
 # --------------------------------------------------------------------------- manager
 class Manager:
     def __init__(self) -> None:
@@ -1638,6 +1765,7 @@ class Manager:
         self.removed: list[Target] = []  # switched off, but still to be cleaned up in MA
         self.route = "vban" if str(self.options.get("audio_route", "airplay")) == "vban" else "airplay"
         self.airplay_id: str | None = None
+        self.remote = RemoteControl()
         self.stopping = threading.Event()
 
     def ma_host(self) -> str:
@@ -1861,6 +1989,7 @@ class Manager:
     def shutdown(self) -> None:
         self.stopping.set()
         self._stop_targets(list(self.targets.values()))
+        self.remote.stop()
 
     def overview(self) -> dict:
         info: dict = {"token": bool(self.ma.token), "error": "", "players": [], "route": self.route}
@@ -1971,6 +2100,8 @@ def main() -> None:
     server = ThreadingHTTPServer(("0.0.0.0", port), make_handler(mgr))
     try:
         log(f"announcing devices on {mgr.lan_if}")
+        if mgr.route == "airplay" and mgr.options.get("tidal_controls", True):
+            mgr.remote.start()
         mgr.restore()
         threading.Thread(target=server.serve_forever, daemon=True).start()
         log(f"sidebar page ready (port {port})")

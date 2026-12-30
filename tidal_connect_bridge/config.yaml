@@ -1,5 +1,5 @@
 name: Tidal Connect bridge
-version: "0.10.0"
+version: "0.11.0"
 slug: tidal_connect_bridge
 url: https://github.com/Schnillonski/ha-tidal-connect-bridge
 description: >-

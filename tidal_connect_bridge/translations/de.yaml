@@ -10,7 +10,7 @@ configuration:
     description: Der Player wird gestoppt, wenn von Tidal so lange nichts kommt, zum Beispiel nach dem Trennen. Eine Pause wird stattdessen als Pause angezeigt.
   tidal_controls:
     name: Lautstärke und Tasten
-    description: Lautstärke abgleichen, Tidal pausieren, wenn der Player gestoppt wird, und die Medientasten von Home Assistant an Tidal weitergeben.
+    description: Lautstärke abgleichen, Tidal pausieren, wenn der Player gestoppt wird, und die Medientasten an Tidal weitergeben.
   group_volume:
     name: Lautstärke für die ganze Gruppe
     description: "An: Die Lautstärke aus der Tidal-App gilt für alle Player der Gruppe. Aus: nur für den gewählten Player selbst, zum Beispiel wenn eine Automation sie an die anderen weitergibt."

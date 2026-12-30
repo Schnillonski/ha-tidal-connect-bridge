@@ -15,7 +15,8 @@ Each switched-on player gets:
 - a pause in Tidal shows as a pause in Music Assistant (2.11 or newer) and Home Assistant, and can be ended from both sides for 10 minutes;
 - volume sync in both directions;
 - stop in Music Assistant pauses Tidal, stop in Home Assistant ends the Tidal connection;
-- Home Assistant's media buttons (dashboard cards, automations, voice) control Tidal while Tidal plays on that player: next, previous, pause, play and play/pause.
+- Home Assistant's media buttons (dashboard cards, automations, voice) control Tidal while Tidal plays on that player: next, previous, pause, play and play/pause;
+- the same buttons on the speaker itself and in Music Assistant, once Music Assistant passes them on (see [Known limits](#known-limits)).
 
 ## Requirements
 
@@ -49,7 +50,7 @@ The page is only reachable through Home Assistant.
 | `ma_token` | | Music Assistant long-lived token (required) |
 | `ma_url` | http://127.0.0.1:8095 | Music Assistant address. The default works when Music Assistant runs as an add-on on the same machine. The audio goes to the same address |
 | `stop_after` | 5 | Seconds of silence from Tidal (for example after a disconnect) before the player is stopped. With `audio_route: vban` this also applies to a pause |
-| `tidal_controls` | true | Volume sync, stop-pauses-Tidal, and Home Assistant media buttons |
+| `tidal_controls` | true | Volume sync, stop-pauses-Tidal, and media buttons |
 | `group_volume` | true | The volume and mute from the Tidal app apply to all players of the group. Off: only to the chosen player itself, for example when a Home Assistant automation passes it on to the others |
 | `audio_route` | airplay | `airplay`: through Music Assistant's AirPlay Receiver, with song info. `vban`: through VBAN Receivers, no song info, about 1.5 s less delay |
 | `log_level` | 3 | Detail level of the Tidal program's log (0 to 6) |
@@ -58,7 +59,8 @@ The page is only reachable through Home Assistant.
 
 - **Delay:** AirPlay adds about 1.5 to 2 seconds between the Tidal app and the speakers.
 - **Extra AirPlay speakers:** each switched-on player also shows up as an AirPlay speaker named "<player> | Music Assistant" on iPhones and Macs in your network.
-- **Media buttons in Home Assistant** work, but Music Assistant itself refuses them for this kind of source, so Home Assistant may show a short "does not support this action" error even though Tidal skipped. The buttons in **Music Assistant's own web page** don't reach Tidal.
+- **Buttons on the speaker and in Music Assistant's own web page** only reach Tidal when Music Assistant's AirPlay Receiver passes them on. No released version does that yet; the add-on is ready for it. It needs `audio_route: airplay`.
+- **Media buttons in Home Assistant** work, but as long as Music Assistant refuses them for this kind of source, Home Assistant may show a short "does not support this action" error even though Tidal skipped.
 - **Play after a pause** from Home Assistant, more than 10 minutes later, goes to Music Assistant only. Start Tidal from the app then.
 - **Changing the selection** restarts Music Assistant's AirPlay Receiver, which briefly cuts off anyone AirPlaying to it at that moment.
 - **At most 10 devices.**

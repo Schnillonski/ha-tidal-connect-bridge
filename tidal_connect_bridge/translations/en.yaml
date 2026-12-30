@@ -10,7 +10,7 @@ configuration:
     description: The player is stopped when Tidal sends nothing for this long, for example after a disconnect. A pause is shown as a pause instead.
   tidal_controls:
     name: Volume and buttons
-    description: Keep the volume in sync, pause Tidal when the player is stopped, and pass Home Assistant's media buttons on to Tidal.
+    description: Keep the volume in sync, pause Tidal when the player is stopped, and pass media buttons on to Tidal.
   group_volume:
     name: Volume for the whole group
     description: "On: the volume from the Tidal app applies to all players of the group. Off: only to the chosen player itself, for example when an automation passes it on to the others."

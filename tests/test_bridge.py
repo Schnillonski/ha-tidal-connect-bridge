@@ -443,6 +443,86 @@ class Playing(BridgeTest):
         self.assertTrue(press("media_play"))
         wait_for(lambda: self.t.control.tidal_state == "PLAYING")
 
+    def ma_presses(self, button: str, token: str | None = None) -> int:
+        """Send a button the way MA's AirPlay Receiver does, and return the HTTP status."""
+        if not self.mgr.remote.server:
+            self.mgr.remote.serve("127.0.0.1")
+        session = [h for m, h, _ in self.receiver.requests if m == "SETUP"][-1]
+        self.assertEqual(session["dacp-id"], self.mgr.remote.dacp_id)
+        port = self.mgr.remote.server.server_address[1]
+        req = urllib.request.Request(f"http://127.0.0.1:{port}/ctrl-int/1/{button}",
+                                     headers={"Active-Remote": token or session["active-remote"]})
+        try:
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                return resp.status
+        except urllib.error.HTTPError as err:
+            with err:
+                return err.code
+
+    def test_buttons_passed_on_by_ma(self):
+        self.playing()
+        for button, command in (("nextitem", "next"), ("previtem", "previous")):
+            self.assertEqual(self.ma_presses(button), 204)
+            wait_for(lambda: self.tidal.commands(command), what=command)
+        self.assertEqual(self.ma_presses("pause"), 204)
+        wait_for(lambda: self.t.state == "paused", what="the pause")
+        time.sleep(1.2)  # longer than stop_after
+        self.assertEqual(self.t.state, "paused")
+        self.assertEqual(self.ma_presses("playpause"), 204)
+        wait_for(lambda: self.t.control.tidal_state == "PLAYING", what="Tidal to go on")
+        self.assertEqual([len(self.tidal.commands(c)) for c in ("next", "previous", "pause", "play")], [1, 1, 1, 1])
+
+    def test_play_from_ma_after_a_pause_in_the_app(self):
+        self.playing()
+        self.tidal.pause()
+        wait_for(lambda: self.t.state == "paused", what="the pause")
+        self.assertEqual(self.ma_presses("play"), 204)
+        wait_for(lambda: self.tidal.commands("play"))
+
+    def test_a_press_that_arrives_from_both_sides_counts_once(self):
+        self.playing()
+        press = self.t.control.on_ha_button
+        self.assertTrue(press("media_next_track"))
+        self.assertEqual(self.ma_presses("nextitem"), 204)
+        self.assertEqual(self.ma_presses("previtem"), 204)
+        self.assertTrue(press("media_previous_track"))
+        wait_for(lambda: self.tidal.commands("next") and self.tidal.commands("previous"))
+        # twice quickly means twice
+        for _ in range(2):
+            self.assertTrue(press("media_next_track"))
+        for _ in range(2):
+            self.assertEqual(self.ma_presses("nextitem"), 204)
+        time.sleep(0.3)
+        self.assertEqual((len(self.tidal.commands("next")), len(self.tidal.commands("previous"))), (3, 1))
+
+    def test_play_pause_from_both_sides_does_not_undo_itself(self):
+        self.playing()
+        self.assertEqual(self.ma_presses("pause"), 204)
+        wait_for(lambda: self.t.control.tidal_state == "PAUSED")
+        self.assertTrue(self.t.control.on_ha_button("media_play_pause"))  # the same press, seen a moment later
+        self.t.control.presses.clear()
+        self.assertTrue(self.t.control.on_ha_button("media_play_pause"))
+        wait_for(lambda: self.t.control.tidal_state == "PLAYING")
+        self.assertEqual(self.ma_presses("pause"), 204)  # MA still took it for playing
+        time.sleep(0.3)
+        self.assertEqual([len(self.tidal.commands(c)) for c in ("pause", "play")], [1, 1])
+
+    def test_two_presses_on_a_speaker_count_twice(self):
+        self.playing()
+        self.ma_presses("nextitem")
+        self.ma_presses("nextitem")
+        wait_for(lambda: len(self.tidal.commands("next")) == 2, what="both")
+
+    def test_ma_buttons_need_an_open_session(self):
+        self.playing()
+        self.assertEqual(self.ma_presses("nextitem", token="1"), 403)
+        self.assertEqual(self.ma_presses("shutdown"), 404)
+        self.tidal.pause()
+        self.t.control.on_ha_button("media_stop")
+        wait_for(lambda: self.t.state == "ready", what="the stream to end")
+        self.assertEqual(self.ma_presses("nextitem"), 403)
+        self.assertEqual(self.tidal.commands("next"), [])
+
     def test_stop_button_ends_the_connection(self):
         press = self.t.control.on_ha_button
         self.assertFalse(press("media_stop"))  # Tidal was never used here

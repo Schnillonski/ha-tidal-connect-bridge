@@ -1,5 +1,8 @@
 # Changelog
 
+## 0.11.0
+- Next, previous, pause and play pressed on a speaker or in Music Assistant can reach Tidal. This also needs a Music Assistant whose AirPlay Receiver passes the buttons on, and no released version does that yet. Until then nothing changes.
+
 ## 0.10.0
 - Stop in Home Assistant now ends the Tidal connection instead of only pausing Tidal: the app lets go of the device. Stop in Music Assistant still pauses.
 
