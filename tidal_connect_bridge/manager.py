@@ -402,6 +402,17 @@ def unescape_avahi(text: str) -> str:
 
 
 def port_open(host: str, port: int) -> bool:
+    # A test connection occupies shairport-sync's only session (sometimes for good), and it then refuses
+    # the real one. On this machine the kernel's list of listening ports tells it without connecting.
+    try:
+        if host == "127.0.0.1" or host == own_address_towards("192.0.2.1"):
+            mine = {"00000000", socket.inet_aton(host)[::-1].hex().upper()}
+            with open("/proc/net/tcp", encoding="ascii") as f:
+                rows = [line.split() for line in f][1:]
+            return any(r[3] == "0A" and r[1].split(":")[0] in mine and int(r[1].split(":")[1], 16) == port
+                       for r in rows)
+    except (OSError, ValueError, IndexError):
+        pass
     try:
         with socket.create_connection((host, port), timeout=2):
             return True
